@@ -78,7 +78,9 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
         states: EList<(Option<HashMap<P, WCState>>, EFailures)>,
     ) -> PerformanceReport<P> {
         let transform_failures = |v: EFailures| {
-            v.into_iter().map(|e| self.config.topo.net_link(e)).collect::<Failures>()
+            v.into_iter()
+                .map(|e| self.config.topo.net_link(e))
+                .collect::<Failures>()
         };
         let transform_state = |state: HashMap<P, WCState>| {
             state
@@ -212,14 +214,16 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
 
         for (s_loads, failures) in results {
             // update the maximum values
-            loads.iter_mut().zip(states.iter_mut()).zip(s_loads.into_iter()).for_each(
-                |((cur, cur_state), new)| {
+            loads
+                .iter_mut()
+                .zip(states.iter_mut())
+                .zip(s_loads.into_iter())
+                .for_each(|((cur, cur_state), new)| {
                     if *cur < new {
                         *cur = new;
                         *cur_state = (Default::default(), failures.clone());
                     }
-                },
-            )
+                })
         }
 
         self.create_report(loads, states)
@@ -313,8 +317,9 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
             let current = data.get_current_state(&self.config.topo, &mut dags, true);
 
             // fill the intermediate result
-            ir.iter_mut().zip(worst_case.into_iter().zip(current)).for_each(
-                |(ir, ((worst_case, worst_state), current))| {
+            ir.iter_mut()
+                .zip(worst_case.into_iter().zip(current))
+                .for_each(|(ir, ((worst_case, worst_state), current))| {
                     // push each prefix, scaled down by its factor
                     ir.push_many(
                         worst_case,
@@ -323,8 +328,7 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
                         &data.prefixes,
                         data.total_demand,
                     );
-                },
-            )
+                })
         }
 
         // finish the intermediate result by summing all elements in the heap, while keeping all
@@ -389,7 +393,10 @@ impl<'a, P> PrefixData<'a, P> {
                 dag_loads[ingress] = 0.0;
 
                 // increase the demand
-                paths.iter().flatten().for_each(|e| link_loads[e] += per_path_demand);
+                paths
+                    .iter()
+                    .flatten()
+                    .for_each(|e| link_loads[e] += per_path_demand);
             }
         }
 
@@ -507,16 +514,24 @@ fn get_wcs_only_ingress<'a, P>(
     // then, go through all remaining demands
     for r in dag.toposort() {
         let edges = &dag[r].next;
-        let norm = 1.0 / edges.len() as f64;
-        let input_load = NodeList::from_other(&dag_loads[r], |_, l| *l * norm);
+        // compute the load that r sends on all its outgoing links
+        let load = if edges.len() == 1 {
+            dag_loads[r].clone()
+        } else {
+            let norm = 1.0 / edges.len() as f64;
+            NodeList::from_other(&dag_loads[r], |_, l| *l * norm)
+        };
+
+        // Compute the worst-case load on all outgoing links on r. This will be the same on all
+        // these links.
+        let (worst_ingress, worst_load) = load
+            .idx_iter()
+            .max_by(|&(_, a), &(_, b)| a.total_cmp(b))
+            .unwrap();
 
         for (n, e) in edges {
-            dag_loads[n].zip_mut(&input_load, |at_n, from_r| *at_n += *from_r);
-            let (worst_ingress, worst_load) =
-                input_load.idx_iter().max_by(|&(_, a), &(_, b)| a.total_cmp(b)).unwrap();
-            if link_loads[e].0 < *worst_load {
-                link_loads[e] = (*worst_load, worst_ingress.into());
-            }
+            dag_loads[n].zip_mut(&load, |at_n, from_r| *at_n += *from_r);
+            link_loads[e] = (*worst_load, worst_ingress.into());
         }
     }
 
@@ -618,7 +633,10 @@ fn get_wcs_only_egress_with_te_paths<'a, P>(
             // `other` may be empty. If not, then check if this is possible with current_lps
             if let Some((other_egress, other_lps)) = other {
                 // if current_lps is None, then `other_egress` is always an option
-                let current_lps = current_lps.as_ref().map(|x| x.as_ref()).unwrap_or(other_lps);
+                let current_lps = current_lps
+                    .as_ref()
+                    .map(|x| x.as_ref())
+                    .unwrap_or(other_lps);
                 // check if their intersection is empty
                 if current_lps.is_disjoint(other_lps) {
                     // they are incompatible
@@ -715,8 +733,10 @@ fn get_wcs_both_ingresses_and_egresses<'a, P>(
 
             for (n, e) in edges {
                 dag_loads[n].zip_mut(&input_load, |at_n, from_r| *at_n += *from_r);
-                let (worst_ingress, worst_load) =
-                    input_load.idx_iter().max_by(|&(_, a), &(_, b)| a.total_cmp(b)).unwrap();
+                let (worst_ingress, worst_load) = input_load
+                    .idx_iter()
+                    .max_by(|&(_, a), &(_, b)| a.total_cmp(b))
+                    .unwrap();
                 if link_loads[e].0 < *worst_load {
                     link_loads[e] = (
                         *worst_load,
