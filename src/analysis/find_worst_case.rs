@@ -693,7 +693,7 @@ fn get_wcs_both_ingresses_and_egresses<'a, P>(
     dags: &mut DagCache,
 ) -> EList<(f64, WCState)> {
     // for each prefix, we find the worst-case total load for each link
-    let mut link_loads: EList<(f64, WCState)> = EList::new(topo);
+    let mut worst_case_link_loads: EList<(f64, WCState)> = EList::new(topo);
 
     // try to find the worst-case routing inputs for prefix p
     for (&egress, _) in egresses.iter() {
@@ -719,8 +719,8 @@ fn get_wcs_both_ingresses_and_egresses<'a, P>(
             // update that maximum link load, but only if it is larger than what we currently
             // have there
             for e in paths.iter().flatten() {
-                if link_loads[e].0 < per_path_demand {
-                    link_loads[e] = (per_path_demand, WCState::Both { ingress, egress })
+                if worst_case_link_loads[e].0 < per_path_demand {
+                    worst_case_link_loads[e] = (per_path_demand, WCState::Both { ingress, egress })
                 }
             }
         }
@@ -728,17 +728,24 @@ fn get_wcs_both_ingresses_and_egresses<'a, P>(
         // then, go through all remaining demands
         for r in dag.toposort() {
             let edges = &dag[r].next;
-            let norm = 1.0 / edges.len() as f64;
-            let input_load = NodeList::from_other(&dag_loads[r], |_, l| *l * norm);
+            // compute the load that r sends to its out neighbors
+            let load = if edges.len() == 1 {
+                dag_loads[r].clone()
+            } else {
+                let norm = 1.0 / edges.len() as f64;
+                NodeList::from_other(&dag_loads[r], |_, l| *l * norm)
+            };
+
+            // compute the worst-case
+            let (worst_ingress, worst_load) = load
+                .idx_iter()
+                .max_by(|&(_, a), &(_, b)| a.total_cmp(b))
+                .unwrap();
 
             for (n, e) in edges {
-                dag_loads[n].zip_mut(&input_load, |at_n, from_r| *at_n += *from_r);
-                let (worst_ingress, worst_load) = input_load
-                    .idx_iter()
-                    .max_by(|&(_, a), &(_, b)| a.total_cmp(b))
-                    .unwrap();
-                if link_loads[e].0 < *worst_load {
-                    link_loads[e] = (
+                dag_loads[n].zip_mut(&load, |at_n, from_r| *at_n += *from_r);
+                if worst_case_link_loads[e].0 < *worst_load {
+                    worst_case_link_loads[e] = (
                         *worst_load,
                         WCState::Both {
                             ingress: worst_ingress,
@@ -750,7 +757,7 @@ fn get_wcs_both_ingresses_and_egresses<'a, P>(
         }
     }
 
-    link_loads
+    worst_case_link_loads
 }
 
 struct MatchingEgressIterator<'a> {
