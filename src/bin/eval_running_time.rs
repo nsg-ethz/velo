@@ -4,13 +4,14 @@
 use std::{collections::HashMap, time::Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressIterator};
+use maplit::btreeset;
 use ordered_float::NotNan;
 use rand::prelude::*;
 use serde::Serialize;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use velo::{
     algorithms::Topology,
-    analysis::{ClusterSettings, Velo},
+    analysis::{ClusterSettings, Uncertainty, Velo},
     explorer::{NetParams, NetworkSampler},
     progress_style,
     traffic_matrix::*,
@@ -38,6 +39,8 @@ struct Datapoint {
     config_seed: u64,
     /// Seed used to sample the traffic matrix
     tm_seed: u64,
+    /// The kind of traffic
+    traffic_kind: TrafficKind,
     /// Number of destination prefixes
     num_prefixes: u32,
     /// The parameter for the repulsion factor. This is a uniform distribution, and describes the
@@ -89,17 +92,26 @@ fn main() {
                 .filter(|t| t.num_internals() >= 40)
                 .collect(),
         ),
+        traffic_kind: Dimension::new(
+            TrafficKind::Egress,
+            vec![
+                TrafficKind::Internal,
+                TrafficKind::Ingress,
+                TrafficKind::Egress,
+                TrafficKind::Transit,
+            ],
+        ),
         num_externals: Dimension::new(30, vec![100]),
         num_prefixes: Dimension::new(100_000, vec![]),
         repulsion_uniform_width: Dimension::new_f64(8.0, vec![]),
         attraction_shape: Dimension::new_f64(0.8, vec![]),
         friction_uniform_width: Dimension::new_f64(2.0, vec![]),
-        num_initial_states: Dimension::new(30, vec![]),
-        cluster_target: Dimension::new(300, vec![100, 600, 1000]),
+        num_initial_states: Dimension::new(30, vec![100]),
+        cluster_target: Dimension::new(300, vec![100, 600, 1000, 100_000]),
         cluster_mode: Dimension::new(ClusterMode::NormalizedScaled, vec![]),
         link_failures: Dimension::new(2, vec![0, 1, 2]),
         input_changes: Dimension::new(Some(10), vec![Some(1), Some(100), None]),
-        num_te_paths: Dimension::new(0, vec![1, 3, 5]),
+        num_te_paths: Dimension::new(0, vec![3, 5, 10]),
     };
 
     let scenarios = exploration.scenarios();
@@ -132,8 +144,9 @@ fn main() {
         cluster_target,
         cluster_mode,
         link_failures,
-        input_changes,
+        mut input_changes,
         num_te_paths,
+        traffic_kind,
     } in scenarios.into_iter().progress_with(main_pb)
     {
         let (net, traffic_matrix, current_state) =
@@ -145,12 +158,37 @@ fn main() {
 
         let start_time = Instant::now();
         let mut config = Velo::new(net);
-        config.with_clustering(ClusterSettings::FixedNum {
-            num: cluster_target,
-            mode: cluster_mode,
-        });
+        if cluster_target < tm_params.num_prefixes as usize {
+            config.with_clustering(ClusterSettings::FixedNum {
+                num: cluster_target,
+                mode: cluster_mode,
+            });
+        } else {
+            config.with_clustering(ClusterSettings::None);
+        }
         config.directional_link_failures();
         config.multi_progress(multi_pb.clone());
+
+        let mut ingress_rng = StdRng::seed_from_u64(net_params.config_seed);
+        let mut ingresses: Vec<_> = net.internal_indices().collect();
+        ingresses.shuffle(&mut ingress_rng);
+        let ingresses = ingresses.into_iter().take(net_params.num_externals).collect();
+        let egresses = net.external_indices().map(|x| (x, btreeset! {100})).collect();
+        let uncertainty = match traffic_kind {
+            TrafficKind::Ingress => Some(Uncertainty::Ingress { ingresses }),
+            TrafficKind::Egress => Some(Uncertainty::Egress { egresses }),
+            TrafficKind::Transit => Some(Uncertainty::Both {
+                egresses,
+                ingresses,
+            }),
+            TrafficKind::Internal => {
+                input_changes = Some(0);
+                None
+            }
+        };
+        if let Some(uncertainty) = uncertainty {
+            config.set_default_uncertainty(uncertainty);
+        }
 
         // prepare the te paths
         let te_paths = (0..10).map(|_| sample_paths(net, num_te_paths, &mut rng)).collect_vec();
@@ -176,6 +214,7 @@ fn main() {
             num_externals: net_params.num_externals,
             config_seed: net_params.config_seed,
             tm_seed: tm_params.tm_seed,
+            traffic_kind,
             num_prefixes: tm_params.num_prefixes,
             repulsion_uniform_width: tm_params.repulsion_uniform_width.into_inner(),
             attraction_shape: tm_params.attraction_shape.into_inner(),
@@ -185,7 +224,7 @@ fn main() {
             cluster_mode,
             link_failures,
             input_changes: input_changes.map(|x| x.to_string()).unwrap_or("inf".to_string()),
-            num_te_paths,
+            num_te_paths: num_te_paths * 10, // we create these number of paths for 10 different clusters.
             running_time_sec,
             analysis_time_sec,
             clustering_time_sec,
@@ -275,11 +314,23 @@ struct Parameters {
     input_changes: Option<usize>,
     /// Number of traffic engineering paths
     num_te_paths: usize,
+    /// The kind of traffic
+    traffic_kind: TrafficKind,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+enum TrafficKind {
+    Ingress,
+    Egress,
+    Transit,
+    Internal,
 }
 
 struct Exploration {
     /// Seed used to sample both the config and the traffic matrix
     seeds: Vec<u64>,
+    /// Kind of traffic to evaluate
+    traffic_kind: Dimension<TrafficKind>,
     /// The topology
     topo: Dimension<TopologyZoo>,
     /// Number of external routers
@@ -328,10 +379,9 @@ impl Exploration {
         let mut scenarios = Vec::new();
 
         for seed in self.seeds.iter().copied() {
-            let (config_seed, tm_seed) = (seed, seed);
-
-            for topo in self.topo.range.iter().copied() {
-                for link_failures in self.link_failures.range.iter().copied() {
+            for traffic_kind in self.traffic_kind.range.iter().copied() {
+                let (config_seed, tm_seed) = (seed, seed);
+                for num_externals in self.num_externals.range.iter().copied() {
                     scenarios.push(Parameters {
                         net: NetParams {
                             topo,
@@ -351,229 +401,247 @@ impl Exploration {
                         input_changes,
                         link_failures,
                         num_te_paths,
+                        traffic_kind,
+                    })
+                }
+                for num_prefixes in self.num_prefixes.range.iter().copied() {
+                    scenarios.push(Parameters {
+                        net: NetParams {
+                            topo,
+                            num_externals,
+                            config_seed,
+                        },
+                        tm: TmParams {
+                            tm_seed,
+                            num_prefixes,
+                            repulsion_uniform_width,
+                            attraction_shape,
+                            friction_uniform_width,
+                            num_initial_states,
+                        },
+                        cluster_target,
+                        cluster_mode,
+                        input_changes,
+                        link_failures,
+                        num_te_paths,
+                        traffic_kind,
+                    })
+                }
+                for repulsion_uniform_width in self.repulsion_uniform_width.range.iter().copied() {
+                    scenarios.push(Parameters {
+                        net: NetParams {
+                            topo,
+                            num_externals,
+                            config_seed,
+                        },
+                        tm: TmParams {
+                            tm_seed,
+                            num_prefixes,
+                            repulsion_uniform_width,
+                            attraction_shape,
+                            friction_uniform_width,
+                            num_initial_states,
+                        },
+                        cluster_target,
+                        cluster_mode,
+                        input_changes,
+                        link_failures,
+                        num_te_paths,
+                        traffic_kind,
+                    })
+                }
+                for attraction_shape in self.attraction_shape.range.iter().copied() {
+                    scenarios.push(Parameters {
+                        net: NetParams {
+                            topo,
+                            num_externals,
+                            config_seed,
+                        },
+                        tm: TmParams {
+                            tm_seed,
+                            num_prefixes,
+                            repulsion_uniform_width,
+                            attraction_shape,
+                            friction_uniform_width,
+                            num_initial_states,
+                        },
+                        cluster_target,
+                        cluster_mode,
+                        input_changes,
+                        link_failures,
+                        num_te_paths,
+                        traffic_kind,
+                    })
+                }
+                for friction_uniform_width in self.friction_uniform_width.range.iter().copied() {
+                    scenarios.push(Parameters {
+                        net: NetParams {
+                            topo,
+                            num_externals,
+                            config_seed,
+                        },
+                        tm: TmParams {
+                            tm_seed,
+                            num_prefixes,
+                            repulsion_uniform_width,
+                            attraction_shape,
+                            friction_uniform_width,
+                            num_initial_states,
+                        },
+                        cluster_target,
+                        cluster_mode,
+                        input_changes,
+                        link_failures,
+                        num_te_paths,
+                        traffic_kind,
+                    })
+                }
+                for num_initial_states in self.num_initial_states.range.iter().copied() {
+                    scenarios.push(Parameters {
+                        net: NetParams {
+                            topo,
+                            num_externals,
+                            config_seed,
+                        },
+                        tm: TmParams {
+                            tm_seed,
+                            num_prefixes,
+                            repulsion_uniform_width,
+                            attraction_shape,
+                            friction_uniform_width,
+                            num_initial_states,
+                        },
+                        cluster_target,
+                        cluster_mode,
+                        input_changes,
+                        link_failures,
+                        num_te_paths,
+                        traffic_kind,
+                    })
+                }
+                for cluster_target in self.cluster_target.range.iter().copied() {
+                    scenarios.push(Parameters {
+                        net: NetParams {
+                            topo,
+                            num_externals,
+                            config_seed,
+                        },
+                        tm: TmParams {
+                            tm_seed,
+                            num_prefixes,
+                            repulsion_uniform_width,
+                            attraction_shape,
+                            friction_uniform_width,
+                            num_initial_states,
+                        },
+                        cluster_target,
+                        cluster_mode,
+                        input_changes,
+                        link_failures,
+                        num_te_paths,
+                        traffic_kind,
+                    })
+                }
+                for cluster_mode in self.cluster_mode.range.iter().copied() {
+                    scenarios.push(Parameters {
+                        net: NetParams {
+                            topo,
+                            num_externals,
+                            config_seed,
+                        },
+                        tm: TmParams {
+                            tm_seed,
+                            num_prefixes,
+                            repulsion_uniform_width,
+                            attraction_shape,
+                            friction_uniform_width,
+                            num_initial_states,
+                        },
+                        cluster_target,
+                        cluster_mode,
+                        input_changes,
+                        link_failures,
+                        num_te_paths,
+                        traffic_kind,
+                    })
+                }
+                for input_changes in self.input_changes.range.iter().copied() {
+                    scenarios.push(Parameters {
+                        net: NetParams {
+                            topo,
+                            num_externals,
+                            config_seed,
+                        },
+                        tm: TmParams {
+                            tm_seed,
+                            num_prefixes,
+                            repulsion_uniform_width,
+                            attraction_shape,
+                            friction_uniform_width,
+                            num_initial_states,
+                        },
+                        cluster_target,
+                        cluster_mode,
+                        input_changes,
+                        link_failures,
+                        num_te_paths,
+                        traffic_kind,
+                    })
+                }
+                for num_te_paths in self.num_te_paths.range.iter().copied() {
+                    scenarios.push(Parameters {
+                        net: NetParams {
+                            topo,
+                            num_externals,
+                            config_seed,
+                        },
+                        tm: TmParams {
+                            tm_seed,
+                            num_prefixes,
+                            repulsion_uniform_width,
+                            attraction_shape,
+                            friction_uniform_width,
+                            num_initial_states,
+                        },
+                        cluster_target,
+                        cluster_mode,
+                        input_changes,
+                        link_failures,
+                        num_te_paths,
+                        traffic_kind,
                     })
                 }
             }
+        }
 
-            for num_externals in self.num_externals.range.iter().copied() {
-                scenarios.push(Parameters {
-                    net: NetParams {
-                        topo,
-                        num_externals,
-                        config_seed,
-                    },
-                    tm: TmParams {
-                        tm_seed,
-                        num_prefixes,
-                        repulsion_uniform_width,
-                        attraction_shape,
-                        friction_uniform_width,
-                        num_initial_states,
-                    },
-                    cluster_target,
-                    cluster_mode,
-                    input_changes,
-                    link_failures,
-                    num_te_paths,
-                })
-            }
-            for num_prefixes in self.num_prefixes.range.iter().copied() {
-                scenarios.push(Parameters {
-                    net: NetParams {
-                        topo,
-                        num_externals,
-                        config_seed,
-                    },
-                    tm: TmParams {
-                        tm_seed,
-                        num_prefixes,
-                        repulsion_uniform_width,
-                        attraction_shape,
-                        friction_uniform_width,
-                        num_initial_states,
-                    },
-                    cluster_target,
-                    cluster_mode,
-                    input_changes,
-                    link_failures,
-                    num_te_paths,
-                })
-            }
-            for repulsion_uniform_width in self.repulsion_uniform_width.range.iter().copied() {
-                scenarios.push(Parameters {
-                    net: NetParams {
-                        topo,
-                        num_externals,
-                        config_seed,
-                    },
-                    tm: TmParams {
-                        tm_seed,
-                        num_prefixes,
-                        repulsion_uniform_width,
-                        attraction_shape,
-                        friction_uniform_width,
-                        num_initial_states,
-                    },
-                    cluster_target,
-                    cluster_mode,
-                    input_changes,
-                    link_failures,
-                    num_te_paths,
-                })
-            }
-            for attraction_shape in self.attraction_shape.range.iter().copied() {
-                scenarios.push(Parameters {
-                    net: NetParams {
-                        topo,
-                        num_externals,
-                        config_seed,
-                    },
-                    tm: TmParams {
-                        tm_seed,
-                        num_prefixes,
-                        repulsion_uniform_width,
-                        attraction_shape,
-                        friction_uniform_width,
-                        num_initial_states,
-                    },
-                    cluster_target,
-                    cluster_mode,
-                    input_changes,
-                    link_failures,
-                    num_te_paths,
-                })
-            }
-            for friction_uniform_width in self.friction_uniform_width.range.iter().copied() {
-                scenarios.push(Parameters {
-                    net: NetParams {
-                        topo,
-                        num_externals,
-                        config_seed,
-                    },
-                    tm: TmParams {
-                        tm_seed,
-                        num_prefixes,
-                        repulsion_uniform_width,
-                        attraction_shape,
-                        friction_uniform_width,
-                        num_initial_states,
-                    },
-                    cluster_target,
-                    cluster_mode,
-                    input_changes,
-                    link_failures,
-                    num_te_paths,
-                })
-            }
-            for num_initial_states in self.num_initial_states.range.iter().copied() {
-                scenarios.push(Parameters {
-                    net: NetParams {
-                        topo,
-                        num_externals,
-                        config_seed,
-                    },
-                    tm: TmParams {
-                        tm_seed,
-                        num_prefixes,
-                        repulsion_uniform_width,
-                        attraction_shape,
-                        friction_uniform_width,
-                        num_initial_states,
-                    },
-                    cluster_target,
-                    cluster_mode,
-                    input_changes,
-                    link_failures,
-                    num_te_paths,
-                })
-            }
-            for cluster_target in self.cluster_target.range.iter().copied() {
-                scenarios.push(Parameters {
-                    net: NetParams {
-                        topo,
-                        num_externals,
-                        config_seed,
-                    },
-                    tm: TmParams {
-                        tm_seed,
-                        num_prefixes,
-                        repulsion_uniform_width,
-                        attraction_shape,
-                        friction_uniform_width,
-                        num_initial_states,
-                    },
-                    cluster_target,
-                    cluster_mode,
-                    input_changes,
-                    link_failures,
-                    num_te_paths,
-                })
-            }
-            for cluster_mode in self.cluster_mode.range.iter().copied() {
-                scenarios.push(Parameters {
-                    net: NetParams {
-                        topo,
-                        num_externals,
-                        config_seed,
-                    },
-                    tm: TmParams {
-                        tm_seed,
-                        num_prefixes,
-                        repulsion_uniform_width,
-                        attraction_shape,
-                        friction_uniform_width,
-                        num_initial_states,
-                    },
-                    cluster_target,
-                    cluster_mode,
-                    input_changes,
-                    link_failures,
-                    num_te_paths,
-                })
-            }
-            for input_changes in self.input_changes.range.iter().copied() {
-                scenarios.push(Parameters {
-                    net: NetParams {
-                        topo,
-                        num_externals,
-                        config_seed,
-                    },
-                    tm: TmParams {
-                        tm_seed,
-                        num_prefixes,
-                        repulsion_uniform_width,
-                        attraction_shape,
-                        friction_uniform_width,
-                        num_initial_states,
-                    },
-                    cluster_target,
-                    cluster_mode,
-                    input_changes,
-                    link_failures,
-                    num_te_paths,
-                })
-            }
-            for num_te_paths in self.num_te_paths.range.iter().copied() {
-                scenarios.push(Parameters {
-                    net: NetParams {
-                        topo,
-                        num_externals,
-                        config_seed,
-                    },
-                    tm: TmParams {
-                        tm_seed,
-                        num_prefixes,
-                        repulsion_uniform_width,
-                        attraction_shape,
-                        friction_uniform_width,
-                        num_initial_states,
-                    },
-                    cluster_target,
-                    cluster_mode,
-                    input_changes,
-                    link_failures,
-                    num_te_paths,
-                })
+        for topo in self.topo.range.iter().copied() {
+            for traffic_kind in self.traffic_kind.range.iter().copied() {
+                for link_failures in self.link_failures.range.iter().copied() {
+                    for seed in self.seeds.iter().copied() {
+                        let (config_seed, tm_seed) = (seed, seed);
+                        scenarios.push(Parameters {
+                            net: NetParams {
+                                topo,
+                                num_externals,
+                                config_seed,
+                            },
+                            tm: TmParams {
+                                tm_seed,
+                                num_prefixes,
+                                repulsion_uniform_width,
+                                attraction_shape,
+                                friction_uniform_width,
+                                num_initial_states,
+                            },
+                            cluster_target,
+                            cluster_mode,
+                            input_changes,
+                            link_failures,
+                            num_te_paths,
+                            traffic_kind,
+                        })
+                    }
+                }
             }
         }
 

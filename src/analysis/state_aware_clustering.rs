@@ -6,7 +6,7 @@ use itertools::Itertools;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::{
-    algorithms::{GraphList, NodeId, Topology},
+    algorithms::{NodeId, Topology},
     traffic_matrix::{
         ClusterMode, Clustering, Clusters, KMeans, PerPrefixDemand, SingleCluster,
         TrafficMatrixData,
@@ -14,85 +14,49 @@ use crate::{
     MyProgressIterator,
 };
 
-use super::{ClusterSettings, NList, PrefixData, PrefixSettings, TUncertainty, Velo};
+use super::{Cluster, ClusterSettings, NList, PrefixSettings, Velo};
 
 /// Cluster similar prefixes within each prefix equivalence class.
 pub(super) fn cluster<'a, P: Prefix + Send + Sync + 'static>(
     config: &'a Velo<P>,
     pecs: BTreeMap<PrefixSettings<'a>, Vec<(P, NList<f64>)>>,
-) -> (Vec<PrefixData<'a, P>>, f64) {
-    match config.clustering {
-        ClusterSettings::FixedNum { num, mode } => {
-            let (pecs, (non_cluster_data, _)) = split(config, pecs);
-            let (mut cluster_data, cluster_err) = cluster_fixed_num(config, pecs, num, mode);
-            cluster_data.extend(non_cluster_data);
-            check_normalized(&mut cluster_data);
-            (cluster_data, cluster_err)
-        }
+) -> (Vec<Cluster<'a, P>>, f64) {
+    let (mut cluster_data, cluster_err) = match config.clustering {
+        ClusterSettings::FixedNum { num, mode } => cluster_fixed_num(config, pecs, num, mode),
         ClusterSettings::TargetError { target, mode } => {
-            let (pecs, (non_cluster_data, _)) = split(config, pecs);
-            let (mut cluster_data, cluster_err) = cluster_target_error(config, pecs, target, mode);
-            cluster_data.extend(non_cluster_data);
-            check_normalized(&mut cluster_data);
-            (cluster_data, cluster_err)
+            // run the clustering only if necessary
+            cluster_target_error(config, pecs, target, mode)
         }
-        ClusterSettings::None => {
-            let (mut cluster_data, cluster_err) = no_cluster(pecs);
-            check_normalized(&mut cluster_data);
-            (cluster_data, cluster_err)
-        }
-    }
+        ClusterSettings::None => no_cluster(pecs),
+    };
+    check_normalized(&mut cluster_data);
+    (cluster_data, cluster_err)
 }
 
 /// Check that each PrefixData is normalized. If not, then perform the normalization.
-fn check_normalized<P>(pecs: &mut [PrefixData<'_, P>]) {
-    for pec in pecs {
-        let demand_sum = pec.current_norm_demand.iter().sum::<f64>();
-        if approx::relative_eq!(demand_sum, pec.total_demand, max_relative = 1e-7) {
+fn check_normalized<P>(clusters: &mut [Cluster<'_, P>]) {
+    for cluster in clusters {
+        // check that all prefuxes' total demand sum up to the cluster demand
+        let prefix_demands: f64 = cluster.prefixes.iter().map(|(_, l)| *l).sum();
+        if approx::relative_eq!(prefix_demands, 1.0, max_relative = 1e-7) {
+            // prefix load is relative to the total demand
+            cluster.prefixes.iter_mut().for_each(|(_, l)| *l *= cluster.total_demand);
+        } else if approx::relative_eq!(prefix_demands, cluster.total_demand, max_relative = 1e-7) {
+            // data is already normalized
+        } else {
+            panic!("Demands for all prefixes do not sum to the cluster's tot demand");
+        }
+
+        let demand_sum = cluster.current_norm_demand.iter().sum::<f64>();
+        if approx::relative_eq!(demand_sum, cluster.total_demand, max_relative = 1e-7) {
             // data is not yet normalized!
-            pec.current_norm_demand.iter_mut().for_each(|x| *x /= pec.total_demand);
+            cluster.current_norm_demand.iter_mut().for_each(|x| *x /= cluster.total_demand);
         } else if approx::relative_eq!(demand_sum, 1.0, max_relative = 1e-7) {
             // data is already normalized
         } else {
-            panic!("Data is neither normalized, nor is summing up to its total demand! \n  Demand: {:?}\n   Total: {}", pec.current_norm_demand, pec.total_demand);
+            panic!("Data is neither normalized, nor is summing up to its total demand! \n  Demand: {:?}\n   Total: {}", cluster.current_norm_demand, cluster.total_demand);
         }
     }
-}
-
-/// Split the pecs into those that we must cluster, and those that we don't need to cluster.
-fn split<'a, P: Prefix>(
-    config: &'a Velo<P>,
-    pecs: BTreeMap<PrefixSettings<'a>, Vec<(P, NList<f64>)>>,
-) -> (
-    BTreeMap<PrefixSettings<'a>, Vec<(P, NList<f64>)>>,
-    (Vec<PrefixData<'a, P>>, f64),
-) {
-    let mut tot = 0.0;
-    let mut non_cluster_data = Vec::new();
-    let mut out_pecs = BTreeMap::new();
-    for (settings, prefixes) in pecs {
-        if matches!(settings.uncertainty, TUncertainty::Egress { .. }) {
-            out_pecs.insert(settings, prefixes);
-        } else {
-            let mut elem = PrefixData {
-                current_norm_demand: NList::new(&config.topo),
-                current_state: settings.current_state,
-                prefixes: Vec::new(),
-                total_demand: 0.0,
-                te_paths: settings.te_paths,
-                uncertainty: settings.uncertainty,
-            };
-            for (p, x) in prefixes {
-                let sum = x.iter().sum::<f64>();
-                elem.total_demand += sum;
-                elem.prefixes.push((p, sum));
-                elem.current_norm_demand.zip_mut(&x, |a, b| *a += *b);
-            }
-            tot += elem.total_demand;
-            non_cluster_data.push(elem);
-        }
-    }
-    (out_pecs, (non_cluster_data, tot))
 }
 
 fn cluster_target_error<'a, P: Prefix + Send + Sync + 'static>(
@@ -100,7 +64,7 @@ fn cluster_target_error<'a, P: Prefix + Send + Sync + 'static>(
     pecs: BTreeMap<PrefixSettings<'a>, Vec<(P, NList<f64>)>>,
     target_error: f64,
     mode: ClusterMode,
-) -> (Vec<PrefixData<'a, P>>, f64) {
+) -> (Vec<Cluster<'a, P>>, f64) {
     let mut pecs = pecs
         .into_iter()
         .map(|(settings, prefixes)| {
@@ -168,7 +132,7 @@ fn cluster_fixed_num<'a, P: Prefix + Send + Sync + 'static>(
     pecs: BTreeMap<PrefixSettings<'a>, Vec<(P, NList<f64>)>>,
     num_clusters: usize,
     mode: ClusterMode,
-) -> (Vec<PrefixData<'a, P>>, f64) {
+) -> (Vec<Cluster<'a, P>>, f64) {
     let mut pecs = pecs
         .into_iter()
         .map(|(settings, prefixes)| {
@@ -273,13 +237,13 @@ fn assign_clusters(num_clusters: usize, groups: Vec<(f64, usize)>) -> Vec<usize>
 /// Generate an unique PrefixData for each Prefix.
 fn no_cluster<'a, P: Prefix>(
     pecs: BTreeMap<PrefixSettings<'a>, Vec<(P, NList<f64>)>>,
-) -> (Vec<PrefixData<'a, P>>, f64) {
+) -> (Vec<Cluster<'a, P>>, f64) {
     (
         pecs.into_iter()
             .flat_map(|(settings, prefixes)| {
                 prefixes.into_iter().map(move |(p, current_demand)| {
                     let total_demand = current_demand.iter().sum::<f64>();
-                    PrefixData {
+                    Cluster {
                         current_norm_demand: current_demand,
                         current_state: settings.current_state,
                         prefixes: vec![(p, total_demand)],
@@ -326,7 +290,7 @@ fn from_clusters<'a, P: Prefix>(
     mut clusters: Clusters<'_, P>,
     settings: PrefixSettings<'a>,
     topo: &Topology,
-) -> (Vec<PrefixData<'a, P>>, f64) {
+) -> (Vec<Cluster<'a, P>>, f64) {
     let mode = KMeans::default().mode;
 
     let clustering_error = clusters.error_pos(mode) * data.total_demand;
@@ -345,7 +309,7 @@ fn from_clusters<'a, P: Prefix>(
         let total_demand = cluster.members().iter().map(|x| x.scale).sum();
         let per_prefix_demand = cluster.members().iter().map(|x| (x.prefix, x.scale));
 
-        result.push(PrefixData {
+        result.push(Cluster {
             current_norm_demand: current_demand,
             prefixes: per_prefix_demand.into_iter().map(|(p, x)| (p, x / total_demand)).collect(),
             total_demand,

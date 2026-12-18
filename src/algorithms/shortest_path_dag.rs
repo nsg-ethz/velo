@@ -11,7 +11,7 @@ use super::{dijkstra, EdgeList, GraphList, NodeList};
 /// A single-destination shortest-path DAG. The root is the destination of all paths.
 #[derive(Debug, PartialEq, Clone)]
 pub struct ShortestPathDag<E, Ix> {
-    d: NodeList<DagNode<E, Ix>, Ix>,
+    pub(super) d: NodeList<DagNode<E, Ix>, Ix>,
     roots: Vec<NodeIndex<Ix>>,
     toposort: Vec<NodeIndex<Ix>>,
 }
@@ -27,6 +27,12 @@ pub struct DagNode<E, Ix> {
     pub dist: usize,
     /// The specific root node
     pub root: Option<NodeIndex<Ix>>,
+}
+
+impl<E, Ix> DagNode<E, Ix> {
+    pub(crate) fn has_nh(&self) -> bool {
+        !self.next.is_empty()
+    }
 }
 
 impl<E: BoundedMeasure, Ix> Default for DagNode<E, Ix> {
@@ -54,6 +60,19 @@ impl<E: BoundedMeasure + Copy, Ix: IndexType> ShortestPathDag<E, Ix> {
         failures: &EdgeList<bool, Ix>,
     ) -> Self {
         dijkstra::shortest_path_dag(graph, root, failures)
+    }
+
+    /// Create a new DAG from an existing one, including some failed nodes.
+    ///
+    /// The original DAG `self` must be created with a subset of the `failures`, i.e., it cannot
+    /// contain a failure that is not in `failures`. This function also returns a boolean,
+    /// describing whether the DAG actually changed.
+    pub fn with_failures<N, D: EdgeType>(
+        &self,
+        graph: &Graph<N, E, D, Ix>,
+        failures: &EdgeList<bool, Ix>,
+    ) -> (Self, bool) {
+        dijkstra::add_failures(self, graph, failures)
     }
 
     /// Transform all costs of the shortest-path DAG. The function `f` must be homomorphic, i.e.,
@@ -307,6 +326,85 @@ mod test {
         }
     }
 
+    fn test_dag_fail_first(s: &str) {
+        let g = graph_from_string(s);
+
+        let normalize =
+            |dag: &mut ShortestPathDag<u64, u16>| dag.d.iter_mut().for_each(|x| x.next.sort());
+
+        // repeat for each destination
+        for destination in g.node_indices() {
+            // compute the shortest-path rooted at source
+            let dag_no_failure = ShortestPathDag::new(&g, destination);
+            // fail the first edge of the destination
+            let mut failures = EdgeList::<bool, _>::new(&g);
+            let Some(failed_edge) = g.edges_directed(destination, Direction::Incoming).next()
+            else {
+                // no edges to the destination.
+                continue;
+            };
+            failures[failed_edge.id()] = true;
+            let mut dag_with_failure =
+                ShortestPathDag::new_with_failures(&g, destination, &failures);
+            let (mut test, _) = dag_no_failure.with_failures(&g, &failures);
+
+            normalize(&mut test);
+            normalize(&mut dag_with_failure);
+
+            // assert equal data
+            pretty_assertions::assert_eq!(test.d, dag_with_failure.d);
+
+            // check that the topo sort matches
+            let mut visited = g.visit_map();
+
+            for node in test.toposort() {
+                visited.visit(*node);
+                // next must not be visited
+                for (next, _) in &test[node].next {
+                    assert!(
+                        !visited.is_visited(next),
+                        "node {next:?} is already visited before {node:?} was (destination: {destination:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    fn test_same_as_parent(s: &str) {
+        let g = graph_from_string(s);
+
+        for e in g.edge_references() {
+            println!(
+                "[{}]: {} -> {}: {}",
+                e.id().index(),
+                e.source().index(),
+                e.target().index(),
+                e.weight()
+            );
+        }
+
+        for destination in g.node_indices() {
+            let dag = ShortestPathDag::new(&g, destination);
+            let edges_used = dag
+                .d
+                .iter()
+                .flat_map(|x| x.next.iter().map(|(_, e)| *e))
+                .collect::<HashSet<_>>();
+
+            println!("{edges_used:?}");
+
+            // find an edge that is not used in the dag
+            for e in g.edge_indices().filter(|e| !edges_used.contains(e)) {
+                println!("Failing edge {e:?} for for destination {destination:?}");
+                let mut failures = EdgeList::<bool, _>::new(&g);
+                failures[e] = true;
+                let (dag_with_failure, changed) = dag.with_failures(&g, &failures);
+                assert!(!changed, "Function claims that the DAG got changed");
+                pretty_assertions::assert_eq!(dag_with_failure, dag);
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn dag(s in "([0-9]:[0-9]:[1-9][0-9]{0,2};){1,20}") {
@@ -316,6 +414,16 @@ mod test {
         #[test]
         fn toposort(s in "([0-9]:[0-9]:[1-9][0-9]{0,2};){1,20}") {
             test_toposort(&s)
+        }
+
+        #[test]
+        fn from_failure(s in "([0-9]:[0-9]:[1-9][0-9]{0,2};){1,20}") {
+            test_dag_fail_first(&s)
+        }
+
+        #[test]
+        fn from_failure_unchanged(s in "([0-9]:[0-9]:[1-9][0-9]{0,2};){1,100}") {
+            test_same_as_parent(&s)
         }
     }
 }

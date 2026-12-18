@@ -1,6 +1,6 @@
 //! Methods for sampling traffic matrices
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bgpsim::{
     network::Network,
@@ -519,21 +519,6 @@ fn random_distinct_current_state<P: Prefix>(
     seed: Option<u64>,
     progress: bool,
 ) -> HashMap<P, Vec<RouterId>> {
-    let p = match num_states {
-        10 => 0.7,
-        20 => 0.45,
-        30 => 0.31,
-        40 => 0.24,
-        50 => 0.19,
-        60 => 0.16,
-        70 => 0.14,
-        80 => 0.12,
-        90 => 0.105,
-        100 => 0.095,
-        _ => panic!(),
-    };
-    let distr = rand_distr::Geometric::new(p).unwrap();
-
     let mut rng = if let Some(seed) = seed {
         SmallRng::seed_from_u64(seed)
     } else {
@@ -541,31 +526,70 @@ fn random_distinct_current_state<P: Prefix>(
     };
 
     let externals = externals.to_vec();
-    let mut initial_states: HashMap<u64, Vec<RouterId>> = HashMap::new();
+    let mut used_states: HashSet<Vec<RouterId>> = HashSet::from_iter([vec![]]);
+    let mut new_random_state = || {
+        let mut state = vec![];
+        let mut retry = 100;
 
-    let mut sample = || {
-        let n = distr.sample(&mut rng);
-        initial_states
-            .entry(n)
-            .or_insert_with(|| {
-                let x = rng.gen_range(0.0..1.0);
-                let n = if x < 0.3 {
-                    1
-                } else if x < 0.6 {
-                    2
-                } else if x < 0.8 {
-                    3
-                } else {
-                    4
-                };
-                externals.choose_multiple(&mut rng, n).copied().collect_vec()
-            })
-            .clone()
+        while used_states.contains(&state) && retry > 0 {
+            retry -= 1;
+            // generate random states until we find one of them that we didn't use yet.
+            let x = *[1usize, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 5].choose(&mut rng).unwrap();
+            state = externals.choose_multiple(&mut rng, x).copied().sorted().collect_vec();
+        }
+
+        used_states.insert(state.clone());
+        state
+    };
+
+    // generate the set of initial states
+    let initial_states: HashMap<u64, Vec<RouterId>> =
+        (0..num_states).map(|i| (i as u64, new_random_state())).collect();
+
+    let mut sample = |i: usize| {
+        if i < num_states {
+            initial_states[&(i as u64)].clone()
+        } else {
+            let x = rng.gen_range(0..(num_states * num_states)) as f64;
+            let n = (x.sqrt().floor()) as u64;
+            initial_states[&n].clone()
+        }
     };
 
     prefixes
         .into_iter()
+        .enumerate()
         .my_progress("Sampling the current state", false, progress)
-        .map(|p| (p, sample()))
+        .map(|(i, p)| (p, sample(i)))
         .collect()
+}
+
+#[cfg(test)]
+mod test {
+    use std::collections::{BTreeSet, HashSet};
+
+    use bgpsim::types::SimplePrefix;
+
+    use super::*;
+
+    fn num_unique_states<P>(init: HashMap<P, Vec<RouterId>>) -> usize {
+        let states: HashSet<BTreeSet<RouterId>> =
+            init.into_values().map(BTreeSet::from_iter).collect();
+        states.len()
+    }
+
+    #[test]
+    fn correct_number_of_initial_states() {
+        let externals = (0..30).map(RouterId::from).collect::<Vec<_>>();
+
+        for target in [10, 20, 30, 40, 50, 60, 70, 80, 90, 100] {
+            for _ in 0..10 {
+                let prefixes = (0..1_000).map(SimplePrefix::from);
+                let current_state =
+                    random_distinct_current_state(&externals, prefixes, target, None, false);
+                let num_states = num_unique_states(current_state);
+                assert_eq!(num_states, target)
+            }
+        }
+    }
 }

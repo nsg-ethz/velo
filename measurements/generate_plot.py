@@ -36,7 +36,8 @@ def generate_fig4():
         data,
         x="num_edges",
         y="running_time_sec_q90",
-        color="link_failures",
+        color="traffic_kind",
+        line_dash="link_failures",
         log_x=True,
         log_y=True,
     ).show()

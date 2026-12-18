@@ -138,11 +138,12 @@ dependencies = [
 
 [[package]]
 name = "bgpsim"
-version = "0.18.0"
+version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c75b9130c41344f681811e65c5299d3c32adce59c4160e12f8c50c8066fe0b4"
+checksum = "b6b98c8b77500d651b520d47122cd122f4b1f34734ef5c67db23060f90392688"
 dependencies = [
  "bgpsim-macros",
+ "crossbeam",
  "geoutils",
  "include-flate",
  "ipnet",
@@ -150,6 +151,7 @@ dependencies = [
  "lazy_static",
  "log",
  "maplit",
+ "mapproj",
  "ordered-float 3.9.2",
  "petgraph",
  "prefix-trie",
@@ -165,14 +167,14 @@ dependencies = [
 
 [[package]]
 name = "bgpsim-macros"
-version = "0.18.0"
+version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bc1fb31da14bc0d1e191c74e229d84d71ed7504b61017207188667efd411db9"
+checksum = "b814435623718c1bdd0738bb75b7f741b624e1d854551b4907088a3c80920d78"
 dependencies = [
  "ipnet",
  "proc-macro2",
  "quote",
- "syn 1.0.109",
+ "syn 2.0.74",
 ]
 
 [[package]]
@@ -434,6 +436,12 @@ dependencies = [
  "powerfmt",
  "serde",
 ]
+
+[[package]]
+name = "diff"
+version = "0.1.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
 
 [[package]]
 name = "dyn-clone"
@@ -845,6 +853,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d"
 
 [[package]]
+name = "mapproj"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cef28b23f82a86b32a30cfbd8e45fb66645bd677b150636ae277ac9295054c44"
+
+[[package]]
 name = "matrixmultiply"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1075,13 +1089,23 @@ dependencies = [
 
 [[package]]
 name = "prefix-trie"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb5f930995ba4986bd239ba8d8fded67cad82d1db329c4f316f312847cba16aa"
+checksum = "85cf4c7c25f1dd66c76b451e9041a8cfce26e4ca754934fa7aed8d5a59a01d20"
 dependencies = [
  "ipnet",
  "num-traits",
  "serde",
+]
+
+[[package]]
+name = "pretty_assertions"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ae130e2f271fbc2ac3a40fb1d07180839cdbbe443c7a27e1e3c13c5cac0116d"
+dependencies = [
+ "diff",
+ "yansi",
 ]
 
 [[package]]
@@ -1720,6 +1744,7 @@ dependencies = [
  "ordered-float 4.2.2",
  "petgraph",
  "plotly",
+ "pretty_assertions",
  "pretty_env_logger",
  "proptest",
  "pyo3",
@@ -1935,6 +1960,12 @@ checksum = "d7d8a75eaf6557bb84a65ace8609883db44a29951042ada9b393151532e41fcb"
 dependencies = [
  "xml-rs",
 ]
+
+[[package]]
+name = "yansi"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
 name = "zerocopy"

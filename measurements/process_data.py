@@ -17,6 +17,10 @@ def q90(x):
     return x.quantile(0.9)
 
 
+def q100(x):
+    return x.max()
+
+
 def is_measurement(f, root):
     if not os.path.isfile(f):
         return False
@@ -39,13 +43,14 @@ def running_time(data):
     df = df[df["num_prefixes"] == 100_000]
     df = df[df["num_initial_states"] == 30]
     df = df[df["cluster_target"] == 300]
-    df = df[df["input_changes"] == 10.0]
+    df = df[(df["input_changes"] == 10.0) | (df["input_changes"] == 0)]
     df = df[df["num_te_paths"] == 0]
 
     # select the rows
     df = df[
         [
             "num_edges",
+            "traffic_kind",
             "link_failures",
             "running_time_sec",
             "analysis_time_sec",
@@ -54,9 +59,9 @@ def running_time(data):
     ]
 
     # compute statistics
-    df = df.groupby(["num_edges", "link_failures"], as_index=False).aggregate(
-        [q10, q50, q90]
-    )
+    df = df.groupby(
+        ["num_edges", "traffic_kind", "link_failures"], as_index=False
+    ).aggregate([q10, q50, q90, q100])
     new_columns = [
         f"{col}_{quantile}" if quantile else col for col, quantile in df.columns
     ]
@@ -103,22 +108,36 @@ def print_aspect_influence(data):
 
     aspects = {
         "input_changes": (10, [1, 100, np.inf]),
-        "cluster_target": (300, [100, 600, 1000]),
+        "cluster_target": (300, [100, 600, 1_000, 100_000]),
         "num_externals": (30, [100]),
-        "num_te_paths": (0, [1, 3, 5]),
+        "num_initial_states": (30, [100]),
+        "num_te_paths": (0, [30, 50, 100]),
     }
 
-    df = df[[*aspects, "running_time_sec"]]
-    df = df.groupby(list(aspects)).median()
+    df = df[[*aspects, "running_time_sec", "traffic_kind"]]
+    df_median = (
+        df[df["traffic_kind"] != "Internal"]
+        .groupby([*aspects])["running_time_sec"]
+        .median()
+    )
+    df = df.groupby([*aspects, "traffic_kind"]).median().reset_index()
+    df = df.pivot(
+        index=list(aspects), columns="traffic_kind", values="running_time_sec"
+    )
+    df["Median"] = df_median
 
-    base = df["running_time_sec"][tuple(d for d, _ in aspects.values())]
+    for traffic in ("Ingress", "Egress", "Transit", "Median"):
+        base = df[traffic][tuple(d for d, _ in aspects.values())]
+        print(f"\n{traffic} traffic (base: {base:.1f}s):")
 
-    for aspect, (_, values) in aspects.items():
-        for val in values:
-            time = 0
-            key = tuple(val if k == aspect else d for k, (d, _) in aspects.items())
-            time = df["running_time_sec"][key]
-            print(f"{aspect} = {val}: {time} ({time / base})")
+        for aspect, (_, values) in aspects.items():
+            for val in values:
+                time = 0
+                key = tuple(val if k == aspect else d for k, (d, _) in aspects.items())
+                time = df[traffic][key]
+                perc = f"{100 * time / base:5.1f}%"
+                perc_diff = f"{100 * time / base - 100:+5.1f}%"
+                print(f"  {aspect:<18} = {val:>6}: {time:5.1f}s | {perc} | {perc_diff}")
 
 
 def print_usage():

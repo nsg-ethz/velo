@@ -1,7 +1,7 @@
 //! Algorithms for finding the worst-case link loads
 
 use std::{
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap},
+    collections::{hash_map::Entry, BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
     iter::FusedIterator,
     rc::Rc,
 };
@@ -15,20 +15,21 @@ use rayon::prelude::*;
 use smallvec::{smallvec, SmallVec};
 
 use crate::{
-    algorithms::{
-        EdgeId, EdgeList, GraphList, NodeId, NodeList, ShortestPathDag, Topology, TopologyType,
-    },
+    algorithms::{EdgeId, EdgeList, GraphList, NodeId, ShortestPathDag, Topology, TopologyType},
     MyProgressIterator,
 };
 
 use super::{
-    EList, Failures, NList, PerformanceReport, PrefixData, VeloAnalysis, WorstCasePrefixState,
-    WorstCaseState,
+    Cluster, EList, Failures, NList, PerformanceReport, TEPaths, TUncertainty, VeloAnalysis,
+    WorstCasePrefixState, WorstCaseState,
 };
 type Dag = ShortestPathDag<NotNan<f64>, TopologyType>;
 type EFailures = SmallVec<[EdgeId; 4]>;
 type WCEgresses = SmallVec<[NodeId; 2]>;
 type WCIngress = NodeId;
+
+type WorstCaseCacheKey<'a> = (&'a BTreeSet<NodeId>, &'a TUncertainty, Option<&'a TEPaths>);
+type WorstCaseCache<'a> = HashMap<WorstCaseCacheKey<'a>, EList<(f64, WCState)>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) enum WCState {
@@ -54,6 +55,8 @@ impl From<WCIngress> for WCState {
     }
 }
 
+const EMPTY_STATE: &BTreeSet<NodeId> = &BTreeSet::new();
+
 impl WCState {
     pub(super) fn transform(self, topo: &Topology) -> Option<WorstCasePrefixState> {
         match self {
@@ -72,15 +75,13 @@ impl WCState {
 
 impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
     /// Create the final performance report
-    fn create_report(
+    pub(super) fn create_report(
         &self,
         loads: EList<f64>,
         states: EList<(Option<HashMap<P, WCState>>, EFailures)>,
     ) -> PerformanceReport<P> {
         let transform_failures = |v: EFailures| {
-            v.into_iter()
-                .map(|e| self.config.topo.net_link(e))
-                .collect::<Failures>()
+            v.into_iter().map(|e| self.config.topo.net_link(e)).collect::<Failures>()
         };
         let transform_state = |state: HashMap<P, WCState>| {
             state
@@ -126,7 +127,7 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
             return self.analyze_fixed_state(l);
         }
         if l == 0 {
-            let (loads, states) = self.analyze_in_failure(&[], k, keep_state, true);
+            let (loads, states) = analyze_in_failure(self, &[], k, keep_state, true);
             let states = states.map(|_, s| (s, EFailures::new()));
             return self.create_report(loads, states);
         }
@@ -144,8 +145,10 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
             .into_par_iter()
             .progress_with(self.config.progress_bar(
                 format!(
-                    "Find worst-case (p={}, k={}, l={l})",
-                    self.data.len(),
+                    "Find worst-case (n={}, e={}, p={}, k={}, l={l})",
+                    self.config.topo.graph.node_count(),
+                    self.config.topo.graph.edge_count(),
+                    self.clusters.len(),
                     k.map(|x| x.to_string()).unwrap_or("∞ ".to_string()),
                 ),
                 num_cases,
@@ -154,7 +157,7 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
             .map(|failures: Vec<EdgeId>| EFailures::from(failures))
             .map(|failures: EFailures| {
                 (
-                    self.analyze_in_failure(&failures, k, keep_state, false),
+                    analyze_in_failure(self, &failures, k, keep_state, false),
                     failures,
                 )
             })
@@ -189,7 +192,12 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
         let num_cases = scenarios.len();
 
         let pb = self.config.progress_bar(
-            format!("Find worst-case (p={}, k=0, l={l})", self.data.len()),
+            format!(
+                "Find worst-case (n={}, e={}, p={}, k=0, l={l})",
+                self.config.topo.graph.node_count(),
+                self.config.topo.graph.edge_count(),
+                self.clusters.len()
+            ),
             num_cases,
             true,
         );
@@ -199,12 +207,12 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
             .progress_with(pb)
             .map(|failures: Vec<EdgeId>| EFailures::from(failures))
             .map(|failures: EFailures| {
-                let mut dags = self.compute_dags(&failures);
+                let mut dags = compute_dags(self, &failures);
                 let mut loads = EList::new(&self.config.topo);
 
                 // go through each prefix for egress computation
-                for data in self.data.iter() {
-                    let current = data.get_current_state(&self.config.topo, &mut dags, false);
+                for cluster in self.clusters.iter() {
+                    let current = get_current_state(cluster, &self.config.topo, &mut dags, false);
                     loads.zip_mut(&current, |cur, new| *cur += *new);
                 }
 
@@ -214,328 +222,408 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
 
         for (s_loads, failures) in results {
             // update the maximum values
-            loads
-                .iter_mut()
-                .zip(states.iter_mut())
-                .zip(s_loads.into_iter())
-                .for_each(|((cur, cur_state), new)| {
+            loads.iter_mut().zip(states.iter_mut()).zip(s_loads.into_iter()).for_each(
+                |((cur, cur_state), new)| {
                     if *cur < new {
                         *cur = new;
                         *cur_state = (Default::default(), failures.clone());
                     }
-                })
+                },
+            )
         }
 
         self.create_report(loads, states)
     }
-
-    /// Perform the analysis in a specific failure scenario, ignoring the current state.
-    ///
-    /// In this function, we assume that all prefixes can change arbitrarily.
-    fn analyze_worst_case_in_failure(
-        &self,
-        failures: &[EdgeId],
-        keep_state: bool,
-        progress: bool,
-    ) -> (EList<f64>, EList<Option<HashMap<P, WCState>>>) {
-        // prepare the dags.
-        let mut dags = self.compute_dags(failures);
-
-        let mut loads: EList<f64> = EList::new(&self.config.topo);
-        let mut states: EList<Option<HashMap<P, WCState>>> = EList::new(&self.config.topo);
-
-        // do the iteration
-        let iter = if progress {
-            self.data.iter().my_progress_config(
-                format!("Find worst-case (p={}, k=∞ , l=0)", self.data.len()),
-                true,
-                self.config,
-            )
-        } else {
-            self.data.iter().my_progress("", true, false)
-        };
-
-        // go through each prefix
-        for data in iter {
-            let worst_case = data.get_worst_case_state(&self.config.topo, &mut dags, false);
-
-            loads.zip_mut(&worst_case, |cur, (new, _)| *cur += *new);
-            if keep_state {
-                states.zip_mut_move(worst_case, |cur, (_, new)| {
-                    if cur.is_none() {
-                        *cur = Some(HashMap::new());
-                    }
-                    for (prefix, _) in data.prefixes.iter().copied() {
-                        cur.as_mut().unwrap().insert(prefix, new.clone());
-                    }
-                })
-            }
-        }
-
-        (loads, states)
-    }
-
-    /// Perform the analysis in a specific failure scenario
-    fn analyze_in_failure(
-        &self,
-        failures: &[EdgeId],
-        k: Option<usize>,
-        keep_state: bool,
-        progress: bool,
-    ) -> (EList<f64>, EList<Option<HashMap<P, WCState>>>) {
-        let Some(num_input_changes) = k else {
-            // Find the absolute worst-case, allowing all routing inputs to change
-            return self.analyze_worst_case_in_failure(failures, keep_state, progress);
-        };
-
-        let mut dags = self.compute_dags(failures);
-
-        // prepare the result
-        let mut ir: EList<IntermediateResult<P>> = EList::from_fn(&self.config.topo, |_| {
-            IntermediateResult::new(num_input_changes)
-        });
-
-        let iter = if progress {
-            self.data.iter().my_progress_config(
-                format!(
-                    "Find worst-case (p={}, k={num_input_changes}, l=0)",
-                    self.data.len(),
-                ),
-                true,
-                self.config,
-            )
-        } else {
-            self.data.iter().my_progress("", true, false)
-        };
-
-        // go through each prefix
-        for data in iter {
-            // get the worst-case demand based on the cluster
-            let worst_case = data.get_worst_case_state(&self.config.topo, &mut dags, true);
-
-            // get the current demand
-            let current = data.get_current_state(&self.config.topo, &mut dags, true);
-
-            // fill the intermediate result
-            ir.iter_mut()
-                .zip(worst_case.into_iter().zip(current))
-                .for_each(|(ir, ((worst_case, worst_state), current))| {
-                    // push each prefix, scaled down by its factor
-                    ir.push_many(
-                        worst_case,
-                        worst_state,
-                        current,
-                        &data.prefixes,
-                        data.total_demand,
-                    );
-                })
-        }
-
-        // finish the intermediate result by summing all elements in the heap, while keeping all
-        // others in the current state.
-        let result = ir.map(|_, ir| ir.finish(keep_state));
-
-        // split the data
-        let loads = EList::from_other(&result, |_, (l, _)| *l);
-        let result = result.map(|_, (_, x)| x);
-
-        (loads, result)
-    }
-
-    /// Compute the DAG for each border router
-    pub(super) fn compute_dags(&self, failure_list: &[EdgeId]) -> DagCache {
-        let mut failures = EdgeList::new(&self.config.topo);
-        for e in failure_list {
-            failures[e] = true;
-        }
-
-        DagCache::new(
-            self.config
-                .egress_routers
-                .iter()
-                .map(|b| self.config.topo.topo_id(b))
-                .map(|b| {
-                    (
-                        b,
-                        ShortestPathDag::new_with_failures(&self.config.topo, b, &failures)
-                            .map(|x| NotNan::new(x as f64).unwrap()),
-                    )
-                })
-                .collect(),
-        )
-    }
 }
 
-impl<'a, P> PrefixData<'a, P> {
-    /// Compute the link load in the given state, with the given ingresses and egresses.
-    fn get_link_loads(
-        &self,
-        ingresses: &NList<f64>,
-        egresses: &BTreeSet<NodeId>,
-        topo: &Topology,
-        dags: &mut DagCache,
-    ) -> EList<f64> {
-        let dag = dags.get(egresses);
-
-        let mut link_loads = EList::new(topo);
-        let mut dag_loads = ingresses.clone();
-
-        // first, apply all paths
-        for (egress, ingress_paths) in self.get_te_paths() {
-            for (ingress, paths) in ingress_paths {
-                if dag.egress(ingress) != Some(*egress) {
-                    // path is not used!
-                    continue;
-                }
-
-                let demand = dag_loads[ingress];
-                let per_path_demand = demand / paths.len() as f64;
-                dag_loads[ingress] = 0.0;
-
-                // increase the demand
-                paths
-                    .iter()
-                    .flatten()
-                    .for_each(|e| link_loads[e] += per_path_demand);
-            }
-        }
-
-        // then, go through all remaining demands
-        for r in dag.toposort() {
-            let edges = &dag[r].next;
-            let load = dag_loads[r] / edges.len() as f64;
-
-            for (n, e) in edges {
-                dag_loads[n] += load;
-                link_loads[e] += load;
-            }
-        }
-
-        link_loads
-    }
-
-    /// Compute the current state of the prefix data.
-    ///
-    /// - If `normalized` is set to `true`, then this function will return the maximum link loads
-    ///   for the normalized traffic. To get the actual load, you will need to multiply the results
-    ///   by `self.total_demand` (or by the total demand for a specific prefix in `self`).
-    /// - If `normalized` is set to `false`, then this function simply returns the link load in the
-    ///   current state, that would be generated by all prefixes in `self` simultaneously.
-    pub(super) fn get_current_state(
-        &self,
-        topo: &Topology,
-        dags: &mut DagCache,
-        normalized: bool,
-    ) -> EList<f64> {
-        let mut load =
-            self.get_link_loads(&self.current_norm_demand, self.current_state, topo, dags);
-        // undo the normalization if `normalized` is set to false
-        if !normalized {
-            load.iter_mut().for_each(|x| *x *= self.total_demand);
-        }
-        load
-    }
-
-    /// Compute the worst-case link load for the given prefix.
-    ///
-    /// - If `normalized` is set to `true`, then this function will return the maximum link loads
-    ///   for the normalized traffic. To get the actual load, you will need to multiply the results
-    ///   by `self.total_demand` (or by the total demand for a specific prefix in `self`).
-    /// - If `normalized` is set to `false`, then this function simply returns the link load in the
-    ///   current state, that would be generated by all prefixes in `self` simultaneously.
-    #[inline(always)]
-    fn get_worst_case_state(
-        &self,
-        topo: &Topology,
-        dags: &mut DagCache,
-        normalized: bool,
-    ) -> EList<(f64, WCState)> {
-        let mut result = match self.uncertainty {
-            super::TUncertainty::Egress { egresses } => {
-                get_wcs_only_egress(self, egresses, topo, dags)
-            }
-            super::TUncertainty::Ingress { ingresses } => {
-                get_wcs_only_ingress(self, ingresses, topo, dags)
-            }
-            super::TUncertainty::Both {
-                egresses,
-                ingresses,
-            } => get_wcs_both_ingresses_and_egresses(self, ingresses, egresses, topo, dags),
-        };
-        // undo the normalization if `normalized` is set to false
-        if !normalized {
-            result.iter_mut().for_each(|(x, _)| *x *= self.total_demand);
-        }
-        result
-    }
-}
-
-/// Get the worst-case state if only ingresses can change.
+/// Perform the analysis in a specific failure scenario, ignoring the current state.
 ///
-/// This function returns the loads in terms of the normalized link loads, i.e., it will return
-/// 1.0 if all traffic for all prefixes in `data` *can* be routed over the same link.
-fn get_wcs_only_ingress<'a, P>(
-    data: &PrefixData<'a, P>,
-    ingresses: &BTreeSet<NodeId>,
+/// In this function, we assume that all prefixes can change arbitrarily.
+fn analyze_worst_case_in_failure<'a, P: Prefix + Sync + Send + 'static>(
+    velo: &VeloAnalysis<'a, P>,
+    failures: &[EdgeId],
+    keep_state: bool,
+    progress: bool,
+) -> (EList<f64>, EList<Option<HashMap<P, WCState>>>) {
+    // prepare the dags.
+    let mut dags = compute_dags(velo, failures);
+
+    let mut loads: EList<f64> = EList::new(&velo.config.topo);
+    let mut states: EList<Option<HashMap<P, WCState>>> = EList::new(&velo.config.topo);
+
+    // do the iteration
+    let iter = if progress {
+        velo.clusters.iter().my_progress_config(
+            format!(
+                "Find worst-case (n={}, e={}, p={}, k=∞ , l=0)",
+                velo.config.topo.graph.node_count(),
+                velo.config.topo.graph.edge_count(),
+                velo.clusters.len()
+            ),
+            true,
+            velo.config,
+        )
+    } else {
+        velo.clusters.iter().my_progress("", true, false)
+    };
+
+    let mut worst_case_cache = WorstCaseCache::new();
+
+    // go through each prefix
+    for cluster in iter {
+        let worst_case = get_worst_case_state(
+            cluster,
+            &velo.config.topo,
+            &mut dags,
+            false,
+            &mut worst_case_cache,
+        );
+
+        loads.zip_mut(&worst_case, |cur, (new, _)| *cur += *new);
+        if keep_state {
+            states.zip_mut_move(worst_case, |cur, (_, new)| {
+                if cur.is_none() {
+                    *cur = Some(HashMap::new());
+                }
+                for (prefix, _) in cluster.prefixes.iter().copied() {
+                    cur.as_mut().unwrap().insert(prefix, new.clone());
+                }
+            })
+        }
+    }
+
+    (loads, states)
+}
+
+/// Perform the analysis in a specific failure scenario
+fn analyze_in_failure<'a, P: Prefix + Sync + Send + 'static>(
+    velo: &VeloAnalysis<'a, P>,
+    failures: &[EdgeId],
+    k: Option<usize>,
+    keep_state: bool,
+    progress: bool,
+) -> (EList<f64>, EList<Option<HashMap<P, WCState>>>) {
+    let Some(num_input_changes) = k else {
+        // Find the absolute worst-case, allowing all routing inputs to change
+        return analyze_worst_case_in_failure(velo, failures, keep_state, progress);
+    };
+
+    let mut dags = compute_dags(velo, failures);
+
+    // prepare the result
+    let mut ir: EList<IntermediateResult<P>> = EList::from_fn(&velo.config.topo, |_| {
+        IntermediateResult::new(num_input_changes)
+    });
+
+    let iter = if progress {
+        velo.clusters.iter().my_progress_config(
+            format!(
+                "Find worst-case (n={}, e={}, p={}, k={num_input_changes}, l=0)",
+                velo.config.topo.graph.node_count(),
+                velo.config.topo.graph.edge_count(),
+                velo.clusters.len(),
+            ),
+            true,
+            velo.config,
+        )
+    } else {
+        velo.clusters.iter().my_progress("", true, false)
+    };
+
+    let mut worst_case_cache = WorstCaseCache::new();
+
+    // go through each prefix
+    for cluster in iter {
+        // get the current demand
+        let current = get_current_state(cluster, &velo.config.topo, &mut dags, true);
+        // get the normalized worst-case demand for all prefixes in the current cluster.
+        let worst_case = get_worst_case_state(
+            cluster,
+            &velo.config.topo,
+            &mut dags,
+            true,
+            &mut worst_case_cache,
+        );
+        // fill the intermediate result
+        ir.iter_mut().zip(worst_case.into_iter().zip(&current)).for_each(
+            |(ir, ((worst_case, worst_state), current))| {
+                // push each prefix, scaled down by its factor
+                ir.push_many(
+                    worst_case,
+                    worst_state.clone(),
+                    *current,
+                    &cluster.prefixes,
+                    cluster.total_demand,
+                );
+            },
+        );
+    }
+
+    // finish the intermediate result by summing all elements in the heap, while keeping all
+    // others in the current state.
+    let result = ir.map(|_, ir| ir.finish(keep_state));
+
+    // split the data
+    let loads = EList::from_other(&result, |_, (l, _)| *l);
+    let result = result.map(|_, (_, x)| x);
+
+    (loads, result)
+}
+
+/// Compute the DAG for each border router
+pub(super) fn compute_dags<'a, P: Prefix + Sync + Send + 'static>(
+    velo: &VeloAnalysis<'a, P>,
+    failure_list: &[EdgeId],
+) -> DagCache {
+    let mut failures = EdgeList::new(&velo.config.topo);
+    for e in failure_list {
+        failures[e] = true;
+    }
+
+    DagCache::new(
+        velo.config
+            .egress_routers
+            .iter()
+            .map(|b| velo.config.topo.topo_id(b))
+            .map(|b| {
+                (
+                    b,
+                    ShortestPathDag::new_with_failures(&velo.config.topo, b, &failures)
+                        .map(|x| NotNan::new(x as f64).unwrap()),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Compute the link load in the given state, with the given ingresses and egresses.
+fn get_link_loads_in_fixed_state<'a, P>(
+    cluster: &Cluster<'a, P>,
+    ingresses: &NList<f64>,
+    egresses: &BTreeSet<NodeId>,
     topo: &Topology,
     dags: &mut DagCache,
-) -> EList<(f64, WCState)> {
-    let dag = dags.get(data.current_state);
+) -> EList<f64> {
+    let dag = dags.get(egresses);
 
-    // we traverse the DAG once, but for all ingress links together. The inner NList<f64> is the
-    // respective value we maintain for each ingress node.
-    let mut link_loads: EList<(f64, WCState)> = EList::new(topo);
-    let mut dag_loads: NList<NList<f64>> = NList::from_fn(topo, |_| NList::new(topo));
-
-    // start filling all possible ingress links by starting with the complete load from that router.
-    ingresses.iter().for_each(|&r| dag_loads[r][r] = 1.0);
+    let mut link_loads = EList::new(topo);
+    let mut dag_loads = ingresses.clone();
 
     // first, apply all paths
-    for (egress, ingress_paths) in data.get_te_paths() {
+    for (egress, ingress_paths) in cluster.get_te_paths() {
         for (ingress, paths) in ingress_paths {
             if dag.egress(ingress) != Some(*egress) {
                 // path is not used!
                 continue;
             }
 
-            let per_path_demand = dag_loads[ingress][ingress] / paths.len() as f64;
-            dag_loads[ingress][ingress] = 0.0;
+            let demand = dag_loads[ingress];
+            let per_path_demand = demand / paths.len() as f64;
+            dag_loads[ingress] = 0.0;
 
-            // update that maximum link load, but only if it is larger than what we currently
-            // have there
-            for e in paths.iter().flatten() {
-                if link_loads[e].0 < per_path_demand {
-                    link_loads[e] = (per_path_demand, (*ingress).into());
-                }
-            }
+            // increase the demand
+            paths.iter().flatten().for_each(|e| link_loads[e] += per_path_demand);
         }
     }
 
     // then, go through all remaining demands
     for r in dag.toposort() {
         let edges = &dag[r].next;
-        // compute the load that r sends on all its outgoing links
-        let load = if edges.len() == 1 {
-            dag_loads[r].clone()
-        } else {
-            let norm = 1.0 / edges.len() as f64;
-            NodeList::from_other(&dag_loads[r], |_, l| *l * norm)
-        };
-
-        // Compute the worst-case load on all outgoing links on r. This will be the same on all
-        // these links.
-        let (worst_ingress, worst_load) = load
-            .idx_iter()
-            .max_by(|&(_, a), &(_, b)| a.total_cmp(b))
-            .unwrap();
+        let load = dag_loads[r] / edges.len() as f64;
 
         for (n, e) in edges {
-            dag_loads[n].zip_mut(&load, |at_n, from_r| *at_n += *from_r);
-            link_loads[e] = (*worst_load, worst_ingress.into());
+            dag_loads[n] += load;
+            link_loads[e] += load;
         }
     }
 
     link_loads
+}
+
+/// Compute the current state of the cluster.
+///
+/// - If `normalized` is set to `true`, then this function will return the maximum link loads
+///   for the normalized traffic. To get the actual load, you will need to multiply the results
+///   by `self.total_demand` (or by the total demand for a specific prefix in `self`).
+/// - If `normalized` is set to `false`, then this function simply returns the link load in the
+///   current state, that would be generated by all prefixes in `self` simultaneously.
+pub(super) fn get_current_state<'a, P>(
+    cluster: &Cluster<'a, P>,
+    topo: &Topology,
+    dags: &mut DagCache,
+    normalized: bool,
+) -> EList<f64> {
+    let mut load = get_link_loads_in_fixed_state(
+        cluster,
+        &cluster.current_norm_demand,
+        cluster.current_state,
+        topo,
+        dags,
+    );
+    // undo the normalization if `normalized` is set to false
+    if !normalized {
+        load.iter_mut().for_each(|x| *x *= cluster.total_demand);
+    }
+    load
+}
+
+/// Compute the worst-case link load for the given prefix.
+///
+/// - If `normalized` is set to `true`, then this function will return the maximum link loads
+///   for the normalized traffic. To get the actual load, you will need to multiply the results
+///   by `self.total_demand` (or by the total demand for a specific prefix in `self`).
+/// - If `normalized` is set to `false`, then this function simply returns the link load in the
+///   current state, that would be generated by all prefixes in `self` simultaneously.
+#[inline(always)]
+fn get_worst_case_state<'a, P>(
+    cluster: &Cluster<'a, P>,
+    topo: &Topology,
+    dags: &mut DagCache,
+    normalized: bool,
+    worst_case_cache: &mut WorstCaseCache<'a>,
+) -> EList<(f64, WCState)> {
+    let mut result = match cluster.uncertainty {
+        super::TUncertainty::Egress { egresses } => {
+            get_wcs_only_egress(cluster, egresses, topo, dags)
+        }
+        super::TUncertainty::Ingress { ingresses } => {
+            get_wcs_only_ingress(cluster, ingresses, topo, dags, worst_case_cache)
+        }
+        super::TUncertainty::Both {
+            egresses,
+            ingresses,
+        } => get_wcs_both_ingresses_and_egresses(
+            cluster,
+            ingresses,
+            egresses,
+            topo,
+            dags,
+            worst_case_cache,
+        ),
+    };
+    // undo the normalization if `normalized` is set to false
+    if !normalized {
+        result.iter_mut().for_each(|(x, _)| *x *= cluster.total_demand);
+    }
+    result
+}
+
+/// Get the worst-case state if only ingresses can change.
+///
+/// This function returns the loads in terms of the normalized link loads, i.e., it will return
+/// 1.0 if all traffic for all prefixes in `cluster` *can* be routed over the same link.
+fn get_wcs_only_ingress<'a, P>(
+    cluster: &Cluster<'a, P>,
+    ingresses: &BTreeSet<NodeId>,
+    topo: &Topology,
+    dags: &mut DagCache,
+    worst_case_cache: &mut WorstCaseCache<'a>,
+) -> EList<(f64, WCState)> {
+    let key = (cluster.current_state, cluster.uncertainty, cluster.te_paths);
+    let cache_entry = match worst_case_cache.entry(key) {
+        Entry::Occupied(e) => return e.get().clone(),
+        Entry::Vacant(e) => e,
+    };
+
+    let dag = dags.get(cluster.current_state);
+    let ingress_list = ingresses.iter().copied().collect::<Vec<_>>();
+    let mut worst_case_link_loads: EList<(f64, WCState)> = EList::new(topo);
+    _update_wcs_only_ingress(
+        cluster,
+        ingresses,
+        &ingress_list,
+        topo,
+        dag,
+        &mut worst_case_link_loads,
+        WCState::Ingress,
+    );
+    cache_entry.insert(worst_case_link_loads.clone());
+    worst_case_link_loads
+}
+
+/// Update the worst-case state if only ingresses can change.
+///
+/// This function is used both for `get_wcs_only_ingress` and get_wcs_both_ingresses_and_egresses`.
+fn _update_wcs_only_ingress<'a, P>(
+    cluster: &Cluster<'a, P>,
+    ingresses: &BTreeSet<NodeId>,
+    ingress_list: &[NodeId],
+    topo: &Topology,
+    dag: &Dag,
+    worst_case_link_loads: &mut EList<(f64, WCState)>,
+    wc_state: impl Fn(NodeId) -> WCState,
+) {
+    // build the lookup table for mapping the index to an ingress
+    let mut ingresses_with_te_paths = HashSet::new();
+
+    // We store, for each node, the amount of traffic from each ingress.
+    let mut dag_loads: NList<Vec<f64>> = NList::from_fn(topo, |_| vec![0.0; ingresses.len()]);
+
+    // first, apply all paths
+    for (egress, ingress_paths) in cluster.get_te_paths() {
+        // skip all egresses that are not part in the dag.
+        if !dag.roots().contains(egress) {
+            continue;
+        }
+        for (ingress, paths) in ingress_paths {
+            if dag.egress(ingress) != Some(*egress) {
+                // path is not used!
+                continue;
+            }
+            // check if that ingress is actually in the set of ingresses
+            if !ingresses.contains(ingress) {
+                // that ingress does not send any traffic
+                continue;
+            }
+
+            ingresses_with_te_paths.insert(*ingress);
+            let per_path_demand = 1.0 / paths.len() as f64;
+
+            // update that maximum link load, but only if it is larger than what we currently
+            // have there
+            for e in paths.iter().flatten() {
+                if worst_case_link_loads[e].0 < per_path_demand {
+                    worst_case_link_loads[e] = (per_path_demand, wc_state(*ingress));
+                }
+            }
+        }
+    }
+
+    // fill all ingresses that are left with the initial load of 1.
+    ingress_list
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, r)| !ingresses_with_te_paths.contains(r))
+        .for_each(|(idx, r)| dag_loads[r][idx] = 1.0);
+
+    // then, go through all remaining demands
+    for r in dag.toposort() {
+        let edges = &dag[r].next;
+
+        // compute the load that r sends to all its next-hops
+        let load = if edges.len() == 1 {
+            dag_loads[r].clone()
+        } else {
+            let norm = 1.0 / edges.len() as f64;
+            dag_loads[r].iter().map(|x| *x * norm).collect()
+        };
+
+        // get the worst-case load
+        let worst_ingress_idx = load.iter().position_max_by(|a, b| a.total_cmp(b)).unwrap();
+        let worst_load = load[worst_ingress_idx];
+        let worst_ingress = ingress_list[worst_ingress_idx];
+
+        for (n, e) in edges {
+            // update the worst-case if necessary
+            if worst_case_link_loads[e].0 < worst_load {
+                worst_case_link_loads[e] = (worst_load, wc_state(worst_ingress));
+            }
+
+            // update the dag_loads of the next-hop of all edges
+            dag_loads[n].iter_mut().zip(&load).for_each(|(at_n, from_r)| *at_n += *from_r);
+        }
+    }
 }
 
 /// Get the worst-case state if only egresses can change.
@@ -543,15 +631,15 @@ fn get_wcs_only_ingress<'a, P>(
 /// This function returns the loads in terms of the normalized current state.
 #[inline(always)]
 fn get_wcs_only_egress<'a, P>(
-    data: &PrefixData<'a, P>,
+    cluster: &Cluster<'a, P>,
     egresses: &BTreeMap<NodeId, BTreeSet<u32>>,
     topo: &Topology,
     dags: &mut DagCache,
 ) -> EList<(f64, WCState)> {
-    if let Some(te_paths) = data.te_paths {
-        get_wcs_only_egress_with_te_paths(data, egresses, te_paths, topo, dags)
+    if let Some(te_paths) = cluster.te_paths {
+        get_wcs_only_egress_with_te_paths(cluster, egresses, te_paths, topo, dags)
     } else {
-        get_wcs_only_egress_no_te_paths(data, egresses, topo, dags)
+        get_wcs_only_egress_no_te_paths(cluster, egresses, topo, dags)
     }
 }
 
@@ -559,7 +647,7 @@ fn get_wcs_only_egress<'a, P>(
 ///
 /// This function returns the loads in terms of the normalized current state.
 fn get_wcs_only_egress_no_te_paths<'a, P>(
-    data: &PrefixData<'a, P>,
+    cluster: &Cluster<'a, P>,
     egresses: &BTreeMap<NodeId, BTreeSet<u32>>,
     topo: &Topology,
     dags: &mut DagCache,
@@ -573,7 +661,7 @@ fn get_wcs_only_egress_no_te_paths<'a, P>(
         let dag = dags.get(&btreeset![egress]);
 
         // prepare all demands, i.e., the traffic that flows through each node in that DAG.
-        let mut dag_loads: NList<f64> = data.current_norm_demand.clone();
+        let mut dag_loads: NList<f64> = cluster.current_norm_demand.clone();
         // iterate over all nodes in topological order
         for r in dag.toposort() {
             let edges = &dag[r].next;
@@ -596,7 +684,7 @@ fn get_wcs_only_egress_no_te_paths<'a, P>(
 ///
 /// This function returns the loads in terms of the normalized current state.
 fn get_wcs_only_egress_with_te_paths<'a, P>(
-    data: &PrefixData<'a, P>,
+    cluster: &Cluster<'a, P>,
     egresses: &BTreeMap<NodeId, BTreeSet<u32>>,
     te_paths: &BTreeMap<NodeId, BTreeMap<NodeId, Vec<Vec<EdgeId>>>>,
     topo: &Topology,
@@ -633,10 +721,7 @@ fn get_wcs_only_egress_with_te_paths<'a, P>(
             // `other` may be empty. If not, then check if this is possible with current_lps
             if let Some((other_egress, other_lps)) = other {
                 // if current_lps is None, then `other_egress` is always an option
-                let current_lps = current_lps
-                    .as_ref()
-                    .map(|x| x.as_ref())
-                    .unwrap_or(other_lps);
+                let current_lps = current_lps.as_ref().map(|x| x.as_ref()).unwrap_or(other_lps);
                 // check if their intersection is empty
                 if current_lps.is_disjoint(other_lps) {
                     // they are incompatible
@@ -653,7 +738,13 @@ fn get_wcs_only_egress_with_te_paths<'a, P>(
 
             // if we reach this far, the variable `te_egresses` contains a set of egresses, and
             // we now want to check what is the resulting link load in that state.
-            let loads = data.get_link_loads(&data.current_norm_demand, &te_egresses, topo, dags);
+            let loads = get_link_loads_in_fixed_state(
+                cluster,
+                &cluster.current_norm_demand,
+                &te_egresses,
+                topo,
+                dags,
+            );
 
             // finally, update the link loads if it is better
             let state: WCState = te_egresses.iter().copied().collect::<WCEgresses>().into();
@@ -684,79 +775,43 @@ fn get_wcs_only_egress_with_te_paths<'a, P>(
 /// The algorithm looks like a merging of the `get_wcs_only_ingress` and `get_wcs_only_egress`.
 ///
 /// This function returns the loads in terms of the normalized link loads, i.e., it will return
-/// 1.0 if all traffic for all prefixes in `data` *can* be routed over the same link.
+/// 1.0 if all traffic for all prefixes in `cluster` *can* be routed over the same link.
 fn get_wcs_both_ingresses_and_egresses<'a, P>(
-    data: &PrefixData<'a, P>,
+    cluster: &Cluster<'a, P>,
     ingresses: &BTreeSet<NodeId>,
     egresses: &BTreeMap<NodeId, BTreeSet<u32>>,
     topo: &Topology,
     dags: &mut DagCache,
+    worst_case_cache: &mut WorstCaseCache<'a>,
 ) -> EList<(f64, WCState)> {
+    // check if we have already computed that result
+    let key = (EMPTY_STATE, cluster.uncertainty, cluster.te_paths);
+    let cache_entry = match worst_case_cache.entry(key) {
+        Entry::Occupied(e) => return e.get().clone(),
+        Entry::Vacant(e) => e,
+    };
+
     // for each prefix, we find the worst-case total load for each link
     let mut worst_case_link_loads: EList<(f64, WCState)> = EList::new(topo);
 
+    // build the lookup table for mapping the index to an ingress
+    let ingress_list = ingresses.iter().copied().collect::<Vec<_>>();
+
     // try to find the worst-case routing inputs for prefix p
     for (&egress, _) in egresses.iter() {
-        let dag = dags.get(data.current_state);
-
-        // we traverse the DAG once, but for all ingress links together. The inner NList<f64> is the
-        // respective value we maintain for each ingress node.
-        let mut dag_loads: NList<NList<f64>> = NList::from_fn(topo, |_| NList::new(topo));
-
-        // start filling all possible ingress links by adding their dag loads to 1.
-        ingresses.iter().for_each(|&r| dag_loads[r][r] = 1.0);
-
-        // first, apply all paths that are going to that egress.
-        for (&ingress, paths) in data.get_te_paths().get(&egress).into_iter().flatten() {
-            if dag.egress(ingress) != Some(egress) {
-                // path is not used!
-                continue;
-            }
-
-            let per_path_demand = dag_loads[ingress][ingress] / paths.len() as f64;
-            dag_loads[ingress][ingress] = 0.0;
-
-            // update that maximum link load, but only if it is larger than what we currently
-            // have there
-            for e in paths.iter().flatten() {
-                if worst_case_link_loads[e].0 < per_path_demand {
-                    worst_case_link_loads[e] = (per_path_demand, WCState::Both { ingress, egress })
-                }
-            }
-        }
-
-        // then, go through all remaining demands
-        for r in dag.toposort() {
-            let edges = &dag[r].next;
-            // compute the load that r sends to its out neighbors
-            let load = if edges.len() == 1 {
-                dag_loads[r].clone()
-            } else {
-                let norm = 1.0 / edges.len() as f64;
-                NodeList::from_other(&dag_loads[r], |_, l| *l * norm)
-            };
-
-            // compute the worst-case
-            let (worst_ingress, worst_load) = load
-                .idx_iter()
-                .max_by(|&(_, a), &(_, b)| a.total_cmp(b))
-                .unwrap();
-
-            for (n, e) in edges {
-                dag_loads[n].zip_mut(&load, |at_n, from_r| *at_n += *from_r);
-                if worst_case_link_loads[e].0 < *worst_load {
-                    worst_case_link_loads[e] = (
-                        *worst_load,
-                        WCState::Both {
-                            ingress: worst_ingress,
-                            egress,
-                        },
-                    );
-                }
-            }
-        }
+        let dag = dags.get(cluster.current_state);
+        _update_wcs_only_ingress(
+            cluster,
+            ingresses,
+            &ingress_list,
+            topo,
+            dag,
+            &mut worst_case_link_loads,
+            |ingress| WCState::Both { ingress, egress },
+        );
     }
 
+    cache_entry.insert(worst_case_link_loads.clone());
     worst_case_link_loads
 }
 

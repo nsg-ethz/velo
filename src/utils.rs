@@ -13,7 +13,9 @@ use pyo3::{
 };
 
 use crate::{
-    analysis::PerformanceReport, performance::TrafficClass, traffic_matrix::TrafficMatrix,
+    analysis::{PerformanceReport, Uncertainty, Velo},
+    performance::TrafficClass,
+    traffic_matrix::TrafficMatrix,
 };
 
 /// Statistics of the traffic matrix
@@ -85,6 +87,64 @@ impl<P: Prefix> TmStatistics<P> {
                 "[prefix] top {k: >4}: {:.3}",
                 self.per_prefix.iter().map(|(_, x)| x).take(k).sum::<f64>()
             );
+        }
+        for i in 0..10 {
+            println!(
+                "[prefix] {: <16}: {:.3}",
+                self.per_prefix[i].0.to_string(),
+                self.per_prefix[i].1,
+            )
+        }
+        for (source, demand) in self.per_source.iter().take(10) {
+            println!("[source] {: >8}: {demand:.3}", source.fmt(net));
+        }
+        println!();
+    }
+
+    /// Print the traffic matrix statistics.
+    pub fn print_stats_with_metadata<Q, Ospf: OspfImpl>(
+        &self,
+        net: &Network<P, Q, Ospf>,
+        tm: &TrafficMatrix<P>,
+        current_state: &HashMap<P, Vec<RouterId>>,
+        velo: &Velo<P>,
+    ) where
+        P: Prefix,
+    {
+        println!("Total demand:      {:.3}", self.total_demand);
+        for k in [1, 10, 100, 1000] {
+            println!(
+                "[prefix] top {k: >4}: {:.3}",
+                self.per_prefix.iter().map(|(_, x)| x).take(k).sum::<f64>()
+            );
+        }
+        for i in 0..10 {
+            let p = self.per_prefix[i].0;
+            let l = self.per_prefix[i].1;
+            let u = match velo.get_uncertainty(&p) {
+                Uncertainty::Egress { .. } => "Egress ".to_string(),
+                Uncertainty::Ingress { ingresses } => {
+                    format!("Ingress({})", ingresses.iter().fmt_set(net))
+                }
+                Uncertainty::Both { .. } => "Transit".to_string(),
+            };
+            let dst = current_state
+                .get(&p)
+                .map(|x| x.iter().map(|e| velo.internal_peer_of(e)).fmt_set(net))
+                .unwrap_or_else(|| "None".to_string());
+            let src = net
+                .internal_indices()
+                .map(|src| TrafficClass { src, dst: p })
+                .filter_map(|tc| tm.get_key_value(&tc))
+                .map(|(tc, load)| (tc.src, *load))
+                .filter(|(_, load)| *load > 0.01)
+                .sorted_by(|(_, a), (_, b)| b.total_cmp(a))
+                .map(|(src, load)| format!("{}({load:.2})", src.fmt(net)))
+                .join("; ");
+
+            println!("[prefix] {: <15}: {l:.3}: kind: {u}", p.to_string());
+            println!("                          src: {src}");
+            println!("                          dst: {dst}");
         }
         for (source, demand) in self.per_source.iter().take(10) {
             println!("[source] {: >8}: {demand:.3}", source.fmt(net));

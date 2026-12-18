@@ -11,6 +11,7 @@ use std::{
 };
 
 use bgpsim::prelude::*;
+use find_worst_case::{compute_dags, get_current_state};
 use indicatif::{MultiProgress, ProgressBar};
 use maplit::btreeset;
 use ordered_float::NotNan;
@@ -33,13 +34,13 @@ pub fn current_link_load<P: Prefix + Send + Sync + 'static, Q, Ospf: OspfImpl>(
     let config = Velo::new(net);
     let velo = VeloAnalysis::new(&config, current_state, traffic_matrix);
 
-    let mut dags = velo.compute_dags(&[]);
+    let mut dags = compute_dags(&velo, &[]);
     let mut loads: EList<f64> = EList::new(&velo.config.topo);
 
     // go through each egress prefix
-    for data in velo.data.iter() {
+    for cluster in velo.clusters.iter() {
         // get the current demand
-        let current = data.get_current_state(&velo.config.topo, &mut dags, false);
+        let current = get_current_state(cluster, &velo.config.topo, &mut dags, false);
         loads.zip_mut(&current, |cur, new| *cur += *new);
     }
 
@@ -52,7 +53,7 @@ pub fn current_link_load<P: Prefix + Send + Sync + 'static, Q, Ospf: OspfImpl>(
 /// # Verify Isp Performance
 ///
 /// This is a builder pattern to perform end-to-end performance analysis.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Velo<P> {
     /// The topology, extracted from the network.
     topo: Topology,
@@ -95,7 +96,7 @@ pub struct Velo<P> {
 /// If set to `None`, then all prefixes will be treated individually. Otherwise, the prefixes that
 /// have `Uncertainty::Egress` will be clustered according to the given settings, while all others
 /// will simply be clustered according to their prefix equivalence class.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ClusterSettings {
     /// Distribute clusters fairly according to the amount of traffic flowing in each equivalence
     /// class.
@@ -117,7 +118,7 @@ pub enum ClusterSettings {
     None,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, NetworkFormatter)]
 /// Information on what can vary for a given prefix.
 pub enum Uncertainty {
     /// The egress point of the prefix may change
@@ -244,11 +245,6 @@ impl<P: Prefix + Send + Sync + 'static> Velo<P> {
         self
     }
 
-    /// Get the default uncertainty, as currently configured.
-    pub fn get_default_uncertainty(&self) -> &Uncertainty {
-        &self.default_uncertainty
-    }
-
     /// Configure a set of prefixes to be treated with a different uncertainty information.
     pub fn with_uncertainty<I>(&mut self, prefixes: I, uncertainty: Uncertainty) -> &mut Self
     where
@@ -258,9 +254,8 @@ impl<P: Prefix + Send + Sync + 'static> Velo<P> {
 
         // remove this set of prefixes from all other special cases
         for (prev_p, _) in &mut self.uncertainty {
-            let intersection: Vec<P> = prefixes.intersection(prev_p).copied().collect();
-            for p in intersection {
-                prev_p.remove(&p);
+            for p in &prefixes {
+                prev_p.remove(p);
             }
         }
 
@@ -365,9 +360,48 @@ impl<P: Prefix + Send + Sync + 'static> Velo<P> {
         let paths = p.into_iter().map(|(src, dst, paths)| ((src, dst), paths)).collect();
         pecs::transform_te_paths(&paths, self)
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn debug_print_node_mapping(&self) {
+        println!("Node Mapping:");
+        for (net_id, name) in &self.router_names {
+            // skip external ones
+            if self.external_neighbors.contains_key(net_id) {
+                continue;
+            }
+            let node_id = self.topo.topo_id(net_id);
+            println!(
+                "  topo id={}: {name} (net id={})",
+                node_id.index(),
+                net_id.index()
+            )
+        }
+    }
+}
+
+impl<P: Prefix> Velo<P> {
+    /// Get the default uncertainty, as currently configured.
+    pub fn get_uncertainty(&self, prefix: &P) -> &Uncertainty {
+        self.uncertainty
+            .iter()
+            .find(|(ps, _)| ps.contains(prefix))
+            .map(|(_, u)| u)
+            .unwrap_or(&self.default_uncertainty)
+    }
 }
 
 impl<P> Velo<P> {
+    /// Get the internal peer of an external network. This function panics if the external router
+    /// does not exist, or is an internal router.
+    pub fn internal_peer_of(&self, ext: &RouterId) -> RouterId {
+        self.external_neighbors[ext]
+    }
+
+    /// Get the default uncertainty, as currently configured.
+    pub fn get_default_uncertainty(&self) -> &Uncertainty {
+        &self.default_uncertainty
+    }
+
     /// Return a progress bar based on the configuration
     pub(crate) fn progress_bar(
         &self,
@@ -389,9 +423,10 @@ type EList<T> = EdgeList<T, TopologyType>;
 type Failures = SmallVec<[(RouterId, RouterId); 4]>;
 
 #[allow(missing_docs)]
-#[derive(Debug)]
+#[derive(Debug, NetworkFormatter)]
 pub struct WorstCaseState<P> {
     pub routing_inputs: Option<HashMap<P, WorstCasePrefixState>>,
+    #[formatter(fmt = "fmt_list")]
     pub failures: Failures,
 }
 
@@ -432,7 +467,7 @@ pub struct PerformanceReport<P> {
 pub struct VeloAnalysis<'a, P> {
     config: &'a Velo<P>,
     /// The data to analyze
-    pub(crate) data: Vec<PrefixData<'a, P>>,
+    pub(crate) clusters: Vec<Cluster<'a, P>>,
     /// Error (underapproximation)
     error_pos: f64,
     /// Error (overapproximation)
@@ -446,24 +481,25 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
         traffic_matrix: &'a TrafficMatrix<P>,
     ) -> Self {
         let pecs = pecs::find(config, current_state, traffic_matrix);
-        let (mut data, error) = cluster(config, pecs);
+        let (mut clusters, error) = cluster(config, pecs);
 
         // sort the data by total demand
-        data.sort_by(|a, b| b.total_demand.partial_cmp(&a.total_demand).unwrap());
+        clusters.sort_by(|a, b| b.total_demand.partial_cmp(&a.total_demand).unwrap());
+
         let mut error_pos = error / 2.0;
         let error_neg = error / 2.0;
 
         // only take the first few
         if let Some(k) = config.heaviest_pecs {
-            if k < data.len() {
-                error_pos += data[k..].iter().map(|x| x.total_demand).sum::<f64>();
-                data.truncate(k);
+            if k < clusters.len() {
+                error_pos += clusters[k..].iter().map(|x| x.total_demand).sum::<f64>();
+                clusters.truncate(k);
             }
         }
 
         Self {
             config,
-            data,
+            clusters,
             error_pos,
             error_neg,
         }
@@ -471,23 +507,23 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
 
     /// Return the total demand present in the analysis
     pub fn total_demand(&self) -> f64 {
-        self.data.iter().map(|d| d.total_demand).sum()
+        self.clusters.iter().map(|d| d.total_demand).sum()
     }
 
     /// Get the number of clusters (prefixes that are part of the computation)
     pub fn num_clusters(&self) -> usize {
-        self.data.len()
+        self.clusters.len()
     }
 
     /// Compute the current link load.
     pub fn current_link_load(&self) -> HashMap<(RouterId, RouterId), f64> {
-        let mut dags = self.compute_dags(&[]);
+        let mut dags = compute_dags(self, &[]);
         let mut loads: EList<f64> = EList::new(&self.config.topo);
 
         // go through each prefix
-        for egress_data in &self.data {
+        for cluster in &self.clusters {
             // get the current demand
-            let current = egress_data.get_current_state(&self.config.topo, &mut dags, false);
+            let current = get_current_state(cluster, &self.config.topo, &mut dags, false);
             loads.zip_mut(&current, |cur, new| *cur += *new);
         }
 
@@ -506,7 +542,7 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
         // a heap to store the ne
         let mut heap = std::collections::BinaryHeap::<(NotNan<f64>, P)>::new();
         let mut min = 0.0;
-        for &(p, x) in self.data.iter().flat_map(|d| &d.prefixes) {
+        for &(p, x) in self.clusters.iter().flat_map(|cluster| &cluster.prefixes) {
             if min < x {
                 heap.push((NotNan::new(-x).unwrap(), p));
                 if heap.len() > k {
@@ -526,8 +562,8 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
         &mut self,
         te_paths: &'a BTreeMap<NodeId, BTreeMap<NodeId, Vec<Vec<EdgeId>>>>,
     ) {
-        for x in self.data.iter_mut() {
-            x.te_paths = Some(te_paths);
+        for cluster in self.clusters.iter_mut() {
+            cluster.te_paths = Some(te_paths);
         }
     }
 
@@ -538,16 +574,18 @@ impl<'a, P: Prefix + Sync + Send + 'static> VeloAnalysis<'a, P> {
         i: usize,
         te_paths: &'a BTreeMap<NodeId, BTreeMap<NodeId, Vec<Vec<EdgeId>>>>,
     ) {
-        if let Some(x) = self.data.iter_mut().filter(|x| x.uncertainty.only_egress()).nth(i) {
-            x.te_paths = Some(te_paths);
+        if let Some(c) = self.clusters.iter_mut().filter(|c| c.uncertainty.only_egress()).nth(i) {
+            c.te_paths = Some(te_paths);
         }
     }
 }
 
+type TEPaths = BTreeMap<NodeId, BTreeMap<NodeId, Vec<Vec<EdgeId>>>>;
+
 #[derive(Debug)]
-/// Data for a set of prefixes that all have the same configuration, and that have a similar traffic
+/// Data for a cluster of prefixes that all have the same configuration, and that have a similar traffic
 /// distribution.
-pub(crate) struct PrefixData<'a, P> {
+pub(crate) struct Cluster<'a, P> {
     /// The (currnet, normalized) demand, i.e., traffic entering the network. In case this element
     /// describes multiple prefixes, then this current_demand is the sum of all demands for all
     /// prefixes, normalized to sum up to 1.
@@ -559,14 +597,14 @@ pub(crate) struct PrefixData<'a, P> {
     /// The total traffic, i.e., the sum of traffic towards all prefixes.
     total_demand: f64,
     /// All traffic engineering paths configured for that set of prefixes.
-    te_paths: Option<&'a BTreeMap<NodeId, BTreeMap<NodeId, Vec<Vec<EdgeId>>>>>,
+    te_paths: Option<&'a TEPaths>,
     /// The uncertainty mode.
     uncertainty: &'a TUncertainty,
 }
 
 const EMPTY_MAP: &BTreeMap<NodeId, BTreeMap<NodeId, Vec<Vec<EdgeId>>>> = &BTreeMap::new();
 
-impl<'a, P> PrefixData<'a, P> {
+impl<'a, P> Cluster<'a, P> {
     fn get_te_paths(&self) -> &BTreeMap<NodeId, BTreeMap<NodeId, Vec<Vec<EdgeId>>>> {
         self.te_paths.unwrap_or(EMPTY_MAP)
     }

@@ -68,7 +68,9 @@ impl<P: Prefix> PerformanceReport<P> {
                     }
                     // skip if we cannot invent new sources, and the source does not generate any
                     // traffic
-                    if !invent_new && velo.data.iter().all(|x| x.current_norm_demand[src] == 0.0) {
+                    if !invent_new
+                        && velo.clusters.iter().all(|x| x.current_norm_demand[src] == 0.0)
+                    {
                         continue;
                     }
 

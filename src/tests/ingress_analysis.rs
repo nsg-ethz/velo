@@ -143,7 +143,7 @@ fn single_change() {
         .unwrap();
     println!(
         "{:#?}",
-        velo_analysis.data.iter().find(|x| x
+        velo_analysis.clusters.iter().find(|x| x
             .prefixes
             .iter()
             .map(|(p, _)| p)
@@ -197,6 +197,41 @@ fn all_changes() {
     assert_relative_eq!(result.loads[&(int[4], int[2])], 12.0, epsilon = 1e-7);
     assert_relative_eq!(result.loads[&(int[3], int[4])], 12.0, epsilon = 1e-7);
     assert_relative_eq!(result.loads[&(int[4], int[3])], 12.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[4], int[5])], 6.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[5], int[4])], 30.0, epsilon = 1e-7);
+}
+
+#[test]
+fn all_changes_single_failure() {
+    let (net, int, ext) = prepare();
+    let prefixes = ext.iter().map(|e| P::from(e.index() as u32)).collect::<Vec<_>>();
+    let mut velo = Velo::new(&net);
+    let (current_state, traffic_matrix) = tm_even_distr(&int, &ext, &prefixes);
+
+    velo.hide_progress();
+    for &p in &prefixes {
+        velo.with_uncertainty(
+            [p],
+            Uncertainty::Ingress {
+                ingresses: int.iter().copied().collect(),
+            },
+        );
+    }
+
+    let result = velo.prepare(&current_state, &traffic_matrix).analyze(None, 1, false);
+
+    assert_relative_eq!(result.loads[&(int[0], int[1])], 30.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[1], int[0])], 6.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[1], int[2])], 24.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[2], int[1])], 15.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[1], int[3])], 24.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[3], int[1])], 15.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[2], int[3])], 18.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[3], int[2])], 18.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[2], int[4])], 15.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[4], int[2])], 24.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[3], int[4])], 15.0, epsilon = 1e-7);
+    assert_relative_eq!(result.loads[&(int[4], int[3])], 24.0, epsilon = 1e-7);
     assert_relative_eq!(result.loads[&(int[4], int[5])], 6.0, epsilon = 1e-7);
     assert_relative_eq!(result.loads[&(int[5], int[4])], 30.0, epsilon = 1e-7);
 }
