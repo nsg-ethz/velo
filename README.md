@@ -1,21 +1,21 @@
-# Velo: Verifying maximum link loads in a changing world
+# eVelo: Verifying Maximum Link Loads against Topology, Traffic and Inter-Domain Routing Changes
 
-This is the prototype of Velo, as presented in the paper: "Verifying maximum link loads in a changing world" by Tibor Schneider, Stefano Vissicchio, and Laurent Vanbever.
+This is the prototype of eVelo, as presented in the paper: "Verifying maximum link loads in a changing world" and extended in the paper: "Verifying Maximum Link Loads against Topology, Traffic, and Inter-Domain Routing Changes" by Tibor Schneider, Stefano Vissicchio, and Laurent Vanbever.
 
 ## Abstract
-To meet ever more stringent requirements, network operators often need to reason about worst-case link loads. Doing so involves analyzing traffic forwarding after failures and BGP route changes. State-of-the-art systems identify failure scenarios causing congestion, but they ignore route changes.
+To meet ever more stringent requirements, network operators often need to reason about worst-case link loads. Doing so involves analyzing traffic forwarding after failures and BGP route changes. State-of-the-art systems identify failure scenarios causing congestion, but they ignore route changes. 
 
-We present Velo, the first verification system that efficiently finds maximum link loads under failures and route changes. The key building block of Velo is its ability to massively reduce the gigantic space of possible route changes thanks to (i) a router-based abstraction for route changes, (ii) a theoretical characterization of scenarios leading to worst-case link loads, and (iii) an approximation of input traffic matrices. We fully implement and extensively evaluate Velo. Velo takes only a few minutes to accurately compute all worst-case link loads in large ISP networks. It thus provides operators with critical support to robustify network configurations, improve network management and take business decisions.
+We present *eVelo*, the first verification system that efficiently finds maximum link loads under failures *and* route changes. The key building block of *eVelo* is its ability to massively reduce the gigantic space of possible route changes thanks to *(i)* a router-based abstraction for route changes, *(ii)* a theoretical characterization of scenarios leading to worst-case link loads, and *(iii)* an approximation of input traffic matrices. We fully implement and extensively evaluate *eVelo*. *eVelo* takes only a few minutes to accurately compute all worst-case link loads in large ISP networks. It thus provides operators with critical support to robustify network configurations, improve network management and take business decisions.
 
 # About this Repository
 
-This repository contains the prototype of Velo (formerly known as Viper).
+This repository contains the prototype of eVelo.
 It contains all binaries and scripts to run our evaluation.
 Unfortunately, we cannot make the case study public, as it contains confidential information.
 
 ## Dependencies
 
-You need to install a current version of the rust compiler toolchain (version 1.77 or greater).
+You need to install a current version of the rust compiler toolchain.
 Follow the instructions on [rustup.rs](rustup.rs).
 
 You also need a python (>= 3.10) installation, including `pandas`, `numpy`, and `plotly`.
@@ -24,7 +24,7 @@ You also need a python (>= 3.10) installation, including `pandas`, `numpy`, and 
 
 To obtain all the results presented in the paper, you need to first generate the raw data, and then pre-process them using a script.
 
-### Running Time (Figure 4, Figure 8, and results in Section 6.1)
+### Running Time (Figure 5, and results in Section VI.A)
 
 The main entry point for measuring Velo's running time is in the file `src/bin/eval_running_time.rs`.
 To evaluate the running time, we run Velo on a large number of topologies (and other parameters).\
@@ -49,16 +49,15 @@ To prepare the data, run the following script:
 
 ```sh
 cd measurements
-python process_data.py fig4 # writes measurements/effect_kl_ecdf.csv
+python process_data.py fig5 # writes measurements/effect_kl_ecdf.csv
 cd ..
 ``` 
 
-To show Figure 4 or Figure 8, run:
+To show Figure 5, run:
 
 ```sh
 cd measurements
-python generate_plot.py fig4
-python generate_plot.py fig8
+python generate_plot.py fig5
 cd ..
 ``` 
 
@@ -68,9 +67,9 @@ To print the different factors of route changes, number of clusters, number of e
 cd measurements
 python process_data.py time_factors # writes measurements/effect_kl_ecdf.csv
 cd ..
-``` 
+```
 
-### Comparison with QARC (Figure 5)
+### Comparison with QARC (Figure 6)
 
 The main entry point for comparing Velo with QARC is at `src/bin/eval_viper_vs_qarc.rs`.
 The measurements of QARC were obtained from their original paper ["Detecting network load violations for distributed control planes"](https://doi.org/10.1145/3385412.3385976) by inspecting their vector graphics.
@@ -84,12 +83,12 @@ There is no need to pre-process the data. Simply generate the plot as follows:
 
 ```sh
 cd measurements
-python generate_plot.py fig5
+python generate_plot.py fig6
 cd ..
-``` 
+```
 
 
-### Accuracy (Table 1, Figure 6)
+### Accuracy (Table 2)
 
 The main entry point for measuring Velo's accuracy is at `src/bin/eval_accuracy.rs`.
 To measure Velo's accuracy, we find the worst-case for both the original and the approximated traffic matrix and compare their results.
