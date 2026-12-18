@@ -10,7 +10,7 @@ def print_usage():
     print(f"Usage: python {sys.argv[0]} [OPTIONS]")
     print("")
     print("OPTIONS can be only one of the following:")
-    print("   fig4 fig5 fig8")
+    print("   fig5 fig6")
     sys.exit(1)
 
 
@@ -56,37 +56,13 @@ def generate_fig5():
     ).show()
 
 
-def generate_fig8():
-    data = pd.read_csv("running_time_prepared.csv", engine="pyarrow")
-    fig = px.line(
-        data,
-        x="num_edges",
-        y="analysis_time_sec_q90",
-        color="link_failures",
-        log_x=True,
-        log_y=True,
-    )
-    cldf = data[data["link_failures"] == 2]
-    fig.add_traces(
-        go.Scatter(
-            x=cldf["num_edges"],
-            y=cldf["clustering_time_sec_q90"],
-            mode="lines",
-            name="clustering time",
-            # line={"color": "#ff00ff"},
-        )
-    )
-    fig.show()
-
-
 if __name__ == "__main__":
 
     args = set(sys.argv[1:])
     data = {}
     options = {
-        "fig4",
         "fig5",
-        "fig8",
+        "fig6",
     }
 
     if len(args) != 1:
@@ -98,11 +74,8 @@ if __name__ == "__main__":
             print(f"ERROR: Invalid option: {a}\n")
             print_usage()
 
-    if "fig4" in args:
+    if "fig5" in args:
         generate_fig4()
 
-    if "fig5" in args:
+    if "fig6" in args:
         generate_fig5()
-
-    if "fig8" in args:
-        generate_fig8()

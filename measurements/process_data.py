@@ -144,7 +144,7 @@ def print_usage():
     print(f"Usage: python {sys.argv[0]} [OPTIONS]")
     print("")
     print("OPTIONS can be one of the following:")
-    print("   fig4 fig8 time_factors all")
+    print("   fig5 time_factors all")
     sys.exit(1)
 
 
@@ -153,8 +153,7 @@ if __name__ == "__main__":
     args = set(sys.argv[1:])
     data = {}
     options = {
-        "fig4",
-        "fig8",
+        "fig5",
         "time_factors",
         "all",
     }
@@ -168,7 +167,7 @@ if __name__ == "__main__":
             print(f"ERROR: Invalid option: {a}\n")
             print_usage()
 
-    if "fig4" in args or "fig8" in args or "all" in args:
+    if "fig5" in args or "all" in args:
         file_root = "running-time-"
         if file_root not in data:
             data[file_root] = read_most_recent(file_root)
